@@ -43,6 +43,8 @@ requests
 websocket-client
 cryptography
 qrcode
+curl_cffi
+playwright
 ```
 
 > `qrcode` is used without Pillow — the QR code is rendered as text blocks
@@ -51,6 +53,12 @@ qrcode
 > ⚠️ Install `websocket-client`, **not** the legacy `websocket` package.
 > The legacy package shadows the correct module and breaks QR login with
 > `module 'websocket' has no attribute 'create_connection'`.
+>
+> The browser fallback also needs Playwright's Chromium:
+>
+> ```powershell
+> python -m playwright install chromium
+> ```
 
 ---
 
@@ -103,6 +111,7 @@ python Token_Grabber.py
 
 | Problem | Cause / Fix |
 | ------- | ----------- |
+| **Token rotates / account signed out** | Discord flagged a TLS/fingerprint mismatch. The app now uses a Chromium TLS fingerprint and falls back to a real browser; if your IP is flagged, set the optional `PROXY` constant to a clean residential proxy. |
 | **Discord asked for a CAPTCHA** | The current IP is flagged by Discord. Try again later or from a different network. |
 | **"This account has 2FA enabled"** | Enter the 6-digit code from your authenticator app in the optional field. |
 | **"Invalid token (401)"** in Token Check | The token is expired, revoked, or mistyped. |
