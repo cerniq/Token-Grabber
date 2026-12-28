@@ -28,6 +28,7 @@ token with automation may violate Discord's Terms of Service.
 import base64
 import json
 import queue
+import re
 import threading
 import time
 import tkinter as tk
@@ -60,43 +61,85 @@ except ImportError as exc:
 # Constants
 # ---------------------------------------------------------------------------
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/132.0.0.0 Safari/537.36"
-)
-
 API_BASE = "https://discord.com/api/v9"
 
-# Discord's auth endpoints expect a realistic "super properties" header,
-# otherwise the login is treated as a bot and is more likely to be
-# captcha-challenged or rejected.
-SUPER_PROPERTIES = base64.b64encode(
-    json.dumps(
-        {
-            "os": "Windows",
-            "browser": "Chrome",
-            "device": "",
-            "system_locale": "en-US",
-            "browser_user_agent": USER_AGENT,
-            "browser_version": "132.0.0.0",
-            "os_version": "10",
-            "referrer": "",
-            "referring_domain": "",
-            "referrer_current": "",
-            "referring_domain_current": "",
-            "release_channel": "stable",
-            "client_build_number": 379218,
-            "client_event_source": None,
-        }
-    ).encode()
-).decode()
-
-HEADERS = {
-    "content-type": "application/json",
-    "user-agent": USER_AGENT,
-    "x-super-properties": SUPER_PROPERTIES,
+# Discord desktop client identity (fallback values, current as of 2026-12-28).
+# refresh_identity() updates these dynamically from Discord's public update
+# manifest and the /app bundle. Emulating the desktop client (not Chrome) keeps
+# the headers consistent with where the token actually comes from.
+DISCORD_IDENTITY = {
+    "client_build_number": 700817,
+    "native_build_number": 101988,
+    "client_version": "1.0.9275",
+    "os_version": "10.0.19045",
+    "os_sdk_version": "19045",
+    "os_arch": "x64",
+    "app_arch": "x64",
+    "os_build_revision": "5737",
+    "system_locale": "en-US",
+    "browser_version": "44.13.2",        # Electron version
+    "chrome_version": "152.0.7977.169",  # embedded Chromium version
+    "release_channel": "stable",
+    "os": "Windows",
+    "browser": "Discord Client",
 }
+
+
+def _make_user_agent(identity):
+    """Build the Electron desktop User-Agent from an identity dict."""
+    return (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) "
+        f"discord/{identity['client_version']} "
+        f"Chrome/{identity['chrome_version']} "
+        f"Electron/{identity['browser_version']} Safari/537.36"
+    )
+
+
+def _make_super_properties(identity):
+    """Build the desktop client's x-super-properties JSON payload."""
+    return {
+        "os": identity["os"],
+        "browser": identity["browser"],
+        "release_channel": identity["release_channel"],
+        "client_version": identity["client_version"],
+        "os_version": identity["os_version"],
+        "os_version_is_release": True,
+        "os_sdk_version": identity["os_sdk_version"],
+        "os_arch": identity["os_arch"],
+        "app_arch": identity["app_arch"],
+        "system_locale": identity["system_locale"],
+        "has_client_mods": False,
+        "client_launch_id": None,
+        "browser_user_agent": _make_user_agent(identity),
+        "browser_version": identity["browser_version"],
+        "os_build_revision": identity["os_build_revision"],
+        "client_build_number": identity["client_build_number"],
+        "native_build_number": identity["native_build_number"],
+        "client_event_source": None,
+        "launch_signature": None,
+        "client_heartbeat_session_id": None,
+        "client_app_state": "focused",
+    }
+
+
+def _make_headers(identity):
+    """Build the REST headers (UA + client hints + x-super-properties)."""
+    chrome_major = identity["chrome_version"].split(".")[0]
+    return {
+        "content-type": "application/json",
+        "user-agent": _make_user_agent(identity),
+        "x-super-properties": base64.b64encode(
+            json.dumps(_make_super_properties(identity)).encode()
+        ).decode(),
+        "sec-ch-ua": f'"Not?A_Brand";v="24", "Chromium";v="{chrome_major}"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+    }
+
+
+HEADERS = _make_headers(DISCORD_IDENTITY)
+USER_AGENT = _make_user_agent(DISCORD_IDENTITY)
 
 
 class LoginError(Exception):
@@ -224,6 +267,81 @@ _OAEP_PADDING = padding.OAEP(
 def _rsa_decrypt(private_key, b64_string):
     """Decrypt a base64 value that Discord encrypted with our public key."""
     return private_key.decrypt(base64.b64decode(b64_string), _OAEP_PADDING)
+
+
+def _scrape_web_build_number():
+    """Best-effort scrape of the current web client_build_number from /app.
+
+    Discord embeds the build number in one of its JS bundles. Returns an int,
+    or None if the page layout or bundle format changed.
+    """
+    try:
+        page = requests.get(
+            "https://discord.com/app",
+            headers={"user-agent": USER_AGENT},
+            timeout=10,
+        )
+        page.raise_for_status()
+    except requests.RequestException:
+        return None
+
+    asset_hashes = re.findall(r"/assets/([0-9A-Za-z._-]+)\.js", page.text)
+    for asset_hash in reversed(asset_hashes[-3:]):
+        url = f"https://discord.com/assets/{asset_hash}.js"
+        try:
+            bundle = requests.get(url, timeout=10).text
+        except requests.RequestException:
+            continue
+        for pattern in (
+            r'parseInt\("(\d+)",10\)',
+            r'buildNumber["\']?\s*[:=]\s*["\']?(\d{4,10})',
+        ):
+            match = re.search(pattern, bundle)
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def refresh_identity():
+    """Refresh the desktop client identity from Discord's public endpoints.
+
+    Fetches the current client_version + native_build_number from the update
+    manifest and the client_build_number from the /app bundle. Any failure
+    leaves the hardcoded DISCORD_IDENTITY fallback untouched.
+    """
+    global HEADERS, USER_AGENT
+
+    identity = dict(DISCORD_IDENTITY)
+
+    try:
+        response = requests.get(
+            "https://updates.discord.com/distributions/app/manifests/latest",
+            params={
+                "channel": "stable",
+                "platform": "win",
+                "arch": "x64",
+                "install_id": "anything",
+            },
+            timeout=10,
+        )
+        manifest = response.json()
+        host_version = manifest.get("full", {}).get("host_version")
+        if host_version and len(host_version) >= 3:
+            identity["client_version"] = ".".join(str(part) for part in host_version[:3])
+        native = manifest.get("metadata_version")
+        if isinstance(native, int):
+            identity["native_build_number"] = native
+    except requests.RequestException:
+        pass
+    except ValueError:
+        pass
+
+    build = _scrape_web_build_number()
+    if build:
+        identity["client_build_number"] = build
+
+    HEADERS = _make_headers(identity)
+    USER_AGENT = _make_user_agent(identity)
 
 
 # ---------------------------------------------------------------------------
@@ -676,6 +794,9 @@ class TokenApp:
 
 
 def main():
+    # Refresh the client identity in the background so login requests use the
+    # current desktop build; the hardcoded fallback is used until it finishes.
+    threading.Thread(target=refresh_identity, daemon=True).start()
     root = tk.Tk()
     TokenApp(root)
     root.mainloop()
