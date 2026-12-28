@@ -423,7 +423,12 @@ def _browser_login(email=None, password=None):
 
         token = None
         for _ in range(240):  # up to ~2 minutes
-            token = page.evaluate("localStorage.getItem('token')")
+            try:
+                token = page.evaluate(
+                    "() => { try { return localStorage.getItem('token'); } catch (e) { return null; } }"
+                )
+            except Exception:
+                token = None
             if token:
                 break
             page.wait_for_timeout(500)
@@ -457,7 +462,12 @@ def _browser_qr_login():
 
         token = None
         for _ in range(240):  # up to ~2 minutes
-            token = page.evaluate("localStorage.getItem('token')")
+            try:
+                token = page.evaluate(
+                    "() => { try { return localStorage.getItem('token'); } catch (e) { return null; } }"
+                )
+            except Exception:
+                token = None
             if token:
                 break
             page.wait_for_timeout(500)
