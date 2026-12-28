@@ -35,10 +35,26 @@ from tkinter import messagebox, ttk
 
 import qrcode
 import requests
-import websocket
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from qrcode.constants import ERROR_CORRECT_L
+
+# The correct package is "websocket-client" (its module is also named
+# "websocket"). If the legacy gevent "websocket" package is installed, it
+# shadows this module and lacks create_connection, so fail fast with the fix.
+try:
+    from websocket import (
+        create_connection,
+        WebSocketException,
+        WebSocketTimeoutException,
+    )
+except ImportError as exc:
+    raise SystemExit(
+        "The wrong 'websocket' package is installed (websocket-client is required).\n"
+        "Fix it with:\n"
+        "  python -m pip uninstall -y websocket\n"
+        "  python -m pip install websocket-client"
+    ) from exc
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -552,7 +568,7 @@ class TokenApp:
             )
             encoded_public_key = base64.b64encode(spki).decode("utf-8")
 
-            ws = websocket.create_connection(
+            ws = create_connection(
                 "wss://remote-auth-gateway.discord.gg/?v=2",
                 origin="https://discord.com",
                 header={"User-Agent": USER_AGENT},
@@ -574,7 +590,7 @@ class TokenApp:
                     ws.settimeout(0.5)
                     try:
                         raw = ws.recv()
-                    except websocket.WebSocketTimeoutException:
+                    except WebSocketTimeoutException:
                         raw = None
 
                     # Heartbeats must keep flowing while waiting for the scan,
@@ -630,7 +646,7 @@ class TokenApp:
                     ws.close()
                 except Exception:  # noqa: BLE001 - best-effort close
                     pass
-        except websocket.WebSocketException as exc:
+        except WebSocketException as exc:
             if not self._qr_stop.is_set():
                 self.events.put(("qr_done", f"Connection error: {exc}"))
         except LoginError as exc:
