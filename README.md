@@ -47,6 +47,10 @@ qrcode
 
 > `qrcode` is used without Pillow — the QR code is rendered as text blocks
 > in the GUI, so no image library is required.
+>
+> ⚠️ Install `websocket-client`, **not** the legacy `websocket` package.
+> The legacy package shadows the correct module and breaks QR login with
+> `module 'websocket' has no attribute 'create_connection'`.
 
 ---
 
@@ -102,6 +106,7 @@ python Token_Grabber.py
 | **Discord asked for a CAPTCHA** | The current IP is flagged by Discord. Try again later or from a different network. |
 | **"This account has 2FA enabled"** | Enter the 6-digit code from your authenticator app in the optional field. |
 | **"Invalid token (401)"** in Token Check | The token is expired, revoked, or mistyped. |
+| **`module 'websocket' has no attribute 'create_connection'`** | The legacy `websocket` package is installed instead of `websocket-client`. Run `python -m pip uninstall -y websocket` then `python -m pip install websocket-client`. |
 | **QR login times out** | The gateway expires after a few minutes. Click **Start QR Login** again. |
 | **QR login cancelled** | You cancelled the prompt in the Discord mobile app. Start again. |
 
@@ -117,6 +122,11 @@ python Token_Grabber.py
   then exchanges the ticket at `POST /users/@me/remote-auth/login`
   and decrypts the token locally.
 - **Token check** → `GET https://discord.com/api/v9/users/@me`.
+
+Requests identify as the **Discord desktop client** (Electron), not a browser.
+The client build number, client version, and native build number are refreshed
+automatically at startup from Discord's update manifest and `/app` bundle; if
+that fails, the bundled fallback values in `DISCORD_IDENTITY` are used.
 
 ---
 
