@@ -389,6 +389,45 @@ def refresh_identity():
     USER_AGENT = _make_user_agent(identity)
 
 
+def _await_token(page, timeout_seconds=300):
+    """Poll Discord's page for the auth token until login completes.
+
+    Captures the token either from a Discord auth response body (covers
+    email/password, 2FA, and passkey logins) or from localStorage (needed for
+    the QR remote-auth flow, whose token is decrypted client-side).
+    Returns the token, or None on timeout.
+    """
+    captured = {}
+
+    def on_response(response):
+        if captured:
+            return
+        try:
+            if response.request.method == "POST" and "/auth/" in response.url:
+                body = response.json()
+                if isinstance(body, dict) and body.get("token"):
+                    captured["token"] = body["token"]
+        except Exception:
+            pass
+
+    page.on("response", on_response)
+
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        if captured.get("token"):
+            return captured["token"]
+        try:
+            token = page.evaluate(
+                "() => { try { return localStorage.getItem('token'); } catch (e) { return null; } }"
+            )
+        except Exception:
+            token = None
+        if token:
+            return token
+        page.wait_for_timeout(500)
+    return None
+
+
 def _browser_login(email=None, password=None):
     """Log in through a real Chromium browser and capture the token.
 
@@ -421,17 +460,7 @@ def _browser_login(email=None, password=None):
             except Exception:
                 pass  # let the user log in manually if selectors changed
 
-        token = None
-        for _ in range(240):  # up to ~2 minutes
-            try:
-                token = page.evaluate(
-                    "() => { try { return localStorage.getItem('token'); } catch (e) { return null; } }"
-                )
-            except Exception:
-                token = None
-            if token:
-                break
-            page.wait_for_timeout(500)
+        token = _await_token(page)
         browser.close()
         return token
 
@@ -460,17 +489,7 @@ def _browser_qr_login():
         except Exception:
             pass  # the user can click the QR button manually
 
-        token = None
-        for _ in range(240):  # up to ~2 minutes
-            try:
-                token = page.evaluate(
-                    "() => { try { return localStorage.getItem('token'); } catch (e) { return null; } }"
-                )
-            except Exception:
-                token = None
-            if token:
-                break
-            page.wait_for_timeout(500)
+        token = _await_token(page)
         browser.close()
         return token
 
