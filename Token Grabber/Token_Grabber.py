@@ -40,6 +40,24 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from qrcode.constants import ERROR_CORRECT_L
 
+# curl_cffi provides a browser-like TLS (JA3) fingerprint so the handshake
+# matches the Discord desktop client identity. Plain requests/urllib3 has a
+# Python TLS fingerprint that Discord flags and uses to rotate tokens.
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError as exc:
+    raise SystemExit(
+        "curl_cffi is required for a browser-like TLS fingerprint.\n"
+        "Install it with:  python -m pip install curl_cffi"
+    ) from exc
+
+_CFFI_ERRORS = tuple(
+    getattr(cffi_requests, name)
+    for name in ("RequestsError", "RequestException")
+    if hasattr(cffi_requests, name)
+)
+NETWORK_ERRORS = (requests.RequestException,) + _CFFI_ERRORS
+
 # The correct package is "websocket-client" (its module is also named
 # "websocket"). If the legacy gevent "websocket" package is installed, it
 # shadows this module and lacks create_connection, so fail fast with the fix.
@@ -62,6 +80,15 @@ except ImportError as exc:
 # ---------------------------------------------------------------------------
 
 API_BASE = "https://discord.com/api/v9"
+
+# Optional outbound proxy. Leave empty for no proxy. Useful only if your own
+# IP has been flagged by Discord (use a clean residential proxy in that case).
+PROXY = ""
+
+
+def _proxies():
+    """Return proxy kwargs for HTTP clients, or None when disabled."""
+    return {"http": PROXY, "https": PROXY} if PROXY else None
 
 # Discord desktop client identity (fallback values, current as of 2026-12-28).
 # refresh_identity() updates these dynamically from Discord's public update
@@ -166,10 +193,15 @@ def discord_login(email, password, mfa_code=None):
         "gift_code_sku_id": None,
     }
     try:
-        response = requests.post(
-            f"{API_BASE}/auth/login", json=body, headers=HEADERS, timeout=30
+        response = cffi_requests.post(
+            f"{API_BASE}/auth/login",
+            json=body,
+            headers=HEADERS,
+            timeout=30,
+            impersonate="chrome",
+            proxies=_proxies(),
         )
-    except requests.RequestException as exc:
+    except NETWORK_ERRORS as exc:
         raise LoginError(f"Network error while logging in: {exc}") from exc
 
     data = _safe_json(response)
@@ -202,10 +234,15 @@ def _complete_mfa(ticket, mfa_code):
         "login_source": None,
     }
     try:
-        response = requests.post(
-            f"{API_BASE}/auth/mfa/totp", json=body, headers=HEADERS, timeout=30
+        response = cffi_requests.post(
+            f"{API_BASE}/auth/mfa/totp",
+            json=body,
+            headers=HEADERS,
+            timeout=30,
+            impersonate="chrome",
+            proxies=_proxies(),
         )
-    except requests.RequestException as exc:
+    except NETWORK_ERRORS as exc:
         raise LoginError(f"Network error during 2FA: {exc}") from exc
 
     data = _safe_json(response)
@@ -221,12 +258,14 @@ def _complete_mfa(ticket, mfa_code):
 def get_self_user(token):
     """Return (user_dict, error_string) for a token via the @me endpoint."""
     try:
-        response = requests.get(
+        response = cffi_requests.get(
             f"{API_BASE}/users/@me",
             headers={**HEADERS, "authorization": token},
             timeout=30,
+            impersonate="chrome",
+            proxies=_proxies(),
         )
-    except requests.RequestException as exc:
+    except NETWORK_ERRORS as exc:
         return None, f"Network error: {exc}"
 
     if response.status_code == 401:
@@ -276,21 +315,25 @@ def _scrape_web_build_number():
     or None if the page layout or bundle format changed.
     """
     try:
-        page = requests.get(
+        page = cffi_requests.get(
             "https://discord.com/app",
             headers={"user-agent": USER_AGENT},
             timeout=10,
+            impersonate="chrome",
+            proxies=_proxies(),
         )
         page.raise_for_status()
-    except requests.RequestException:
+    except NETWORK_ERRORS:
         return None
 
     asset_hashes = re.findall(r"/assets/([0-9A-Za-z._-]+)\.js", page.text)
     for asset_hash in reversed(asset_hashes[-3:]):
         url = f"https://discord.com/assets/{asset_hash}.js"
         try:
-            bundle = requests.get(url, timeout=10).text
-        except requests.RequestException:
+            bundle = cffi_requests.get(
+                url, timeout=10, impersonate="chrome", proxies=_proxies()
+            ).text
+        except NETWORK_ERRORS:
             continue
         for pattern in (
             r'parseInt\("(\d+)",10\)',
@@ -314,7 +357,7 @@ def refresh_identity():
     identity = dict(DISCORD_IDENTITY)
 
     try:
-        response = requests.get(
+        response = cffi_requests.get(
             "https://updates.discord.com/distributions/app/manifests/latest",
             params={
                 "channel": "stable",
@@ -323,6 +366,8 @@ def refresh_identity():
                 "install_id": "anything",
             },
             timeout=10,
+            impersonate="chrome",
+            proxies=_proxies(),
         )
         manifest = response.json()
         host_version = manifest.get("full", {}).get("host_version")
@@ -331,7 +376,7 @@ def refresh_identity():
         native = manifest.get("metadata_version")
         if isinstance(native, int):
             identity["native_build_number"] = native
-    except requests.RequestException:
+    except NETWORK_ERRORS:
         pass
     except ValueError:
         pass
@@ -342,6 +387,82 @@ def refresh_identity():
 
     HEADERS = _make_headers(identity)
     USER_AGENT = _make_user_agent(identity)
+
+
+def _browser_login(email=None, password=None):
+    """Log in through a real Chromium browser and capture the token.
+
+    Opens discord.com/login, optionally autofills credentials, then polls
+    localStorage until Discord stores a token (the user finishes the login).
+    Returns the token, or None on timeout/cancellation.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise LoginError(
+            "Playwright is required for browser login.\n"
+            "Install it with:\n"
+            "  python -m pip install playwright\n"
+            "  python -m playwright install chromium"
+        ) from exc
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=False,
+            proxy={"server": PROXY} if PROXY else None,
+        )
+        page = browser.new_page()
+        page.goto("https://discord.com/login", wait_until="domcontentloaded")
+        if email and password:
+            try:
+                page.fill("input[name='email']", email)
+                page.fill("input[name='password']", password)
+                page.click("button[type='submit']")
+            except Exception:
+                pass  # let the user log in manually if selectors changed
+
+        token = None
+        for _ in range(240):  # up to ~2 minutes
+            token = page.evaluate("localStorage.getItem('token')")
+            if token:
+                break
+            page.wait_for_timeout(500)
+        browser.close()
+        return token
+
+
+def _browser_qr_login():
+    """Open discord.com/login for QR login and capture the token from storage."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise LoginError(
+            "Playwright is required for browser QR login.\n"
+            "Install it with:\n"
+            "  python -m pip install playwright\n"
+            "  python -m playwright install chromium"
+        ) from exc
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=False,
+            proxy={"server": PROXY} if PROXY else None,
+        )
+        page = browser.new_page()
+        page.goto("https://discord.com/login", wait_until="domcontentloaded")
+        try:
+            page.click("text=Login with QR Code")
+        except Exception:
+            pass  # the user can click the QR button manually
+
+        token = None
+        for _ in range(240):  # up to ~2 minutes
+            token = page.evaluate("localStorage.getItem('token')")
+            if token:
+                break
+            page.wait_for_timeout(500)
+        browser.close()
+        return token
 
 
 # ---------------------------------------------------------------------------
@@ -528,6 +649,7 @@ class TokenApp:
             self.qr_status_var.set(text)
         elif which == "check":
             self.check_status_var.set(text)
+            self.check_btn.config(state="normal")
 
     def _show_token(self, token, source):
         self._current_token = token
@@ -620,10 +742,27 @@ class TokenApp:
         try:
             token = discord_login(email, password, mfa)
             self.events.put(("token", token, "email/password"))
+        except LoginError:
+            # API path blocked (CAPTCHA / flag) -> fall back to a real browser.
+            self.events.put(
+                ("status", "login",
+                 "API login blocked - opening browser. Complete the login there.")
+            )
+            self._login_browser_fallback(email, password)
+        except Exception as exc:  # noqa: BLE001 - surfaced to the user
+            self.events.put(("error", f"Unexpected error: {exc}"))
+
+    def _login_browser_fallback(self, email, password):
+        try:
+            token = _browser_login(email, password)
+            if token:
+                self.events.put(("token", token, "browser login"))
+            else:
+                self.events.put(("error", "Browser login timed out or was cancelled."))
         except LoginError as exc:
             self.events.put(("error", str(exc)))
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.events.put(("error", f"Unexpected error: {exc}"))
+            self.events.put(("error", f"Browser login failed: {exc}"))
 
     def _start_check(self):
         token = self.check_token_var.get().strip()
@@ -766,24 +905,46 @@ class TokenApp:
                     pass
         except WebSocketException as exc:
             if not self._qr_stop.is_set():
-                self.events.put(("qr_done", f"Connection error: {exc}"))
+                self.events.put(
+                    ("status", "qr",
+                     "API QR login failed - opening browser. Scan the QR there.")
+                )
+                self._qr_browser_fallback()
         except LoginError as exc:
             if not self._qr_stop.is_set():
-                self.events.put(("qr_done", str(exc)))
+                self.events.put(
+                    ("status", "qr",
+                     f"API QR login blocked ({exc}) - opening browser. Scan the QR there.")
+                )
+                self._qr_browser_fallback()
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
             if not self._qr_stop.is_set():
                 self.events.put(("qr_done", f"QR login failed: {exc}"))
 
+    def _qr_browser_fallback(self):
+        try:
+            token = _browser_qr_login()
+            if token:
+                self.events.put(("qr_token", token))
+            else:
+                self.events.put(("qr_done", "Browser QR login timed out or was cancelled."))
+        except LoginError as exc:
+            self.events.put(("qr_done", str(exc)))
+        except Exception as exc:  # noqa: BLE001 - surfaced to the user
+            self.events.put(("qr_done", f"Browser QR login failed: {exc}"))
+
     def _exchange_ticket(self, ticket, private_key):
         """Exchange a remote-auth ticket for an encrypted token, then decrypt it."""
         try:
-            response = requests.post(
+            response = cffi_requests.post(
                 f"{API_BASE}/users/@me/remote-auth/login",
                 json={"ticket": ticket},
                 headers=HEADERS,
                 timeout=30,
+                impersonate="chrome",
+                proxies=_proxies(),
             )
-        except requests.RequestException as exc:
+        except NETWORK_ERRORS as exc:
             raise LoginError(f"Network error during ticket exchange: {exc}") from exc
 
         data = _safe_json(response)
