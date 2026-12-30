@@ -1102,8 +1102,12 @@ class TokenApp:
         if error:
             self.events.put(("error", "check", error))
             return
+        discriminator = user.get("discriminator", "0")
+        username = user.get("username", "?")
+        if discriminator and discriminator != "0":
+            username = f"{username}#{discriminator}"
         lines = [
-            f"Username:    {user.get('username', '?')}#{user.get('discriminator', '0')}",
+            f"Username:    {username}",
             f"User ID:     {user.get('id', '?')}",
         ]
         if user.get("email"):
