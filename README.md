@@ -118,6 +118,19 @@ python Token_Grabber.py
 2. Click **Check**.
 3. The account (username, discriminator, ID) is shown if the token is valid.
 
+### Configuration
+
+- **Proxy (optional):** if Discord has flagged your IP, you can route traffic
+  through a proxy by setting the `TOKEN_RETRIEVER_PROXY` environment variable
+  before launching:
+
+```powershell
+$env:TOKEN_RETRIEVER_PROXY = "http://127.0.0.1:8080"
+python Token_Grabber.py
+```
+
+Leave it unset for a direct connection.
+
 ---
 
 ## Troubleshooting
