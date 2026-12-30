@@ -24,52 +24,59 @@ login**, so you get a fresh, stable token directly from Discord's own response.
 
 | Method | Description |
 | ------ | ----------- |
-| **Email / Password** | Log in with your credentials and get the token from Discord's `auth/login` response. Supports accounts with 2FA (enter your 6-digit code). |
-| **QR Login** | Replicates Discord's official "Login with QR Code" flow. Scan the QR with the Discord mobile app and the token is returned automatically. |
+| **Email / Password** | Log in with your credentials and get the token from Discord's `auth/login` response. Supports accounts with 2FA (enter your 6-digit code). If Discord blocks the API login (CAPTCHA/IP flag), the app automatically opens a real browser window for you to finish the login. |
+| **QR Login** | Replicates Discord's official "Login with QR Code" flow. Scan the QR with the Discord mobile app and the token is returned automatically. Falls back to a browser window if the gateway connection fails. |
 | **Token Check** | Paste an existing token to verify it and see the account it belongs to. |
+| **Token History** | Tokens retrieved in this session are kept in a list so you can copy any of them again (memory only — nothing is saved to disk). |
 
-All three tabs are in one simple Tkinter GUI with Copy Token buttons and
-clear status/error messages.
+All three tabs are in one Tkinter GUI with Copy Token buttons, masked
+password input, live status messages, and color-coded results.
 
 ---
 
 ## Requirements
 
 - **Python 3.9+** (tested on Python 3.14)
-- The Python packages listed in [`requirements.txt`](requirements.txt):
+- **Windows** (the client identity spoofing targets the Windows Discord desktop build; other platforms may work but are untested)
+- An internet connection
 
-```
-requests
-websocket-client
-cryptography
-qrcode
-curl_cffi
-playwright
-```
+### Python packages
+
+Everything is listed in [`requirements.txt`](requirements.txt):
+
+| Package | Used for |
+| ------- | -------- |
+| `requests` | Fallback HTTP requests |
+| `curl_cffi` | Browser-like TLS (JA3) fingerprint so Discord doesn't flag the requests |
+| `cryptography` | RSA-OAEP encryption for the QR login handshake |
+| `websocket-client` | The QR remote-auth WebSocket gateway |
+| `qrcode` | Rendering the login QR code as text blocks (no Pillow needed) |
+| `playwright` *(optional)* | Browser fallback when Discord blocks the API login |
 
 > `qrcode` is used without Pillow — the QR code is rendered as text blocks
 > in the GUI, so no image library is required.
->
-> ⚠️ Install `websocket-client`, **not** the legacy `websocket` package.
-> The legacy package shadows the correct module and breaks QR login with
-> `module 'websocket' has no attribute 'create_connection'`.
->
-> The browser fallback also needs Playwright's Chromium:
->
-> ```powershell
-> python -m playwright install chromium
-> ```
+
+> `playwright` is only needed for the browser fallback. If you skip it, the
+> main email/password and QR methods still work; you just won't get the
+> automatic browser fallback when Discord asks for a CAPTCHA.
 
 ---
 
 ## Installation
 
-1. Install Python (if not already installed).
+1. Install Python 3.9 or newer (if not already installed) from
+   [python.org](https://www.python.org/downloads/) — tick **"Add Python to PATH"** during setup.
 2. Open a terminal in this folder.
 3. Install the dependencies:
 
 ```powershell
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+```
+
+4. *(Optional, for the browser fallback)* Install the Playwright browser:
+
+```powershell
+python -m playwright install chromium
 ```
 
 ---
@@ -88,7 +95,13 @@ python Token_Grabber.py
 2. If your account has 2FA enabled, enter the 6-digit code from your
    authenticator app (leave blank otherwise).
 3. Click **Get Token**.
-4. Click **Copy Token** to copy it to the clipboard.
+4. The token appears in the box below — click **Copy Token** to copy it
+   to the clipboard.
+
+> If Discord asks for a CAPTCHA or blocks the API login, the app opens a
+> real Chromium browser window on discord.com/login and fills in your
+> credentials. Finish the login there (CAPTCHA, 2FA prompt, etc.) and the
+> token is captured automatically.
 
 ### QR Login tab
 
@@ -111,13 +124,14 @@ python Token_Grabber.py
 
 | Problem | Cause / Fix |
 | ------- | ----------- |
-| **Token rotates / account signed out** | Discord flagged a TLS/fingerprint mismatch. The app now uses a Chromium TLS fingerprint and falls back to a real browser; if your IP is flagged, set the optional `PROXY` constant to a clean residential proxy. |
-| **Discord asked for a CAPTCHA** | The current IP is flagged by Discord. Try again later or from a different network. |
+| **Discord asked for a CAPTCHA** | The current IP is flagged by Discord. Try again later or from a different network, or install `playwright` so the browser fallback can run. |
 | **"This account has 2FA enabled"** | Enter the 6-digit code from your authenticator app in the optional field. |
 | **"Invalid token (401)"** in Token Check | The token is expired, revoked, or mistyped. |
-| **`module 'websocket' has no attribute 'create_connection'`** | The legacy `websocket` package is installed instead of `websocket-client`. Run `python -m pip uninstall -y websocket` then `python -m pip install websocket-client`. |
 | **QR login times out** | The gateway expires after a few minutes. Click **Start QR Login** again. |
 | **QR login cancelled** | You cancelled the prompt in the Discord mobile app. Start again. |
+| **"curl_cffi is required"** on startup | Run `python -m pip install curl_cffi`. |
+| **"The wrong 'websocket' package is installed"** | Run `python -m pip uninstall -y websocket` then `python -m pip install websocket-client`. |
+| **Browser fallback doesn't open** | Playwright isn't installed. Run `python -m pip install playwright` and `python -m playwright install chromium`. |
 
 ---
 
@@ -131,11 +145,13 @@ python Token_Grabber.py
   then exchanges the ticket at `POST /users/@me/remote-auth/login`
   and decrypts the token locally.
 - **Token check** → `GET https://discord.com/api/v9/users/@me`.
-
-Requests identify as the **Discord desktop client** (Electron), not a browser.
-The client build number, client version, and native build number are refreshed
-automatically at startup from Discord's update manifest and `/app` bundle; if
-that fails, the bundled fallback values in `DISCORD_IDENTITY` are used.
+- **Identity spoofing** → the app fetches Discord's own update manifest and
+  web bundle to send the *current* desktop client build number, user agent,
+  and `x-super-properties` headers, so requests look like they come from the
+  real Discord desktop app (with a matching TLS fingerprint via `curl_cffi`).
+- **Browser fallback** → a real Chromium window (via Playwright) at
+  `discord.com/login`; the token is read from the auth response or
+  `localStorage` once you finish the login.
 
 ---
 
