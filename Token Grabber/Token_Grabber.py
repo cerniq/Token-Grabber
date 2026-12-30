@@ -5,21 +5,18 @@ Discord Token Retriever
 A single-file, open-source, no-logging tool that lets a user retrieve
 their OWN Discord token through a normal, first-party login.
 
-Two retrieval methods are provided:
-
-1. Email / password login (plus optional 2FA TOTP code).
-   The token is captured directly from Discord's own auth/login response,
-   so it is a fresh, stable session token (the DevTools "science" trick
-   can cause Discord to rotate the token, which this avoids).
-
-2. QR-code login (Discord's official remote-auth flow).
-   The user scans a QR with the Discord mobile app, exactly like
-   discord.com/login's "Login with QR Code" button.
+Retrieval methods:
+  * Email / password (plus optional 2FA TOTP code), captured from
+    Discord's own auth/login response.
+  * QR-code login, using Discord's official remote-auth flow.
+  * Token check, to verify an existing token.
+  * A real-browser fallback (Playwright/Chromium) when Discord blocks
+    the direct API login or QR gateway connection.
 
 Design guarantees:
-- No logging, no telemetry, no file writes.
-- All network traffic goes only to Discord's own api/gateway endpoints.
-- The token lives only in memory (GUI widgets + the OS clipboard).
+  * No logging, no telemetry, no file writes (history is memory-only).
+  * All network traffic goes only to Discord's own endpoints.
+  * The token lives only in memory (GUI widgets + the OS clipboard).
 
 WARNING: this tool must only be used on accounts you own. Using a self
 token with automation may violate Discord's Terms of Service.
@@ -27,12 +24,14 @@ token with automation may violate Discord's Terms of Service.
 
 import base64
 import json
+import os
 import queue
 import re
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from dataclasses import dataclass
+from tkinter import ttk
 
 import qrcode
 import requests
@@ -48,24 +47,28 @@ try:
 except ImportError as exc:
     raise SystemExit(
         "curl_cffi is required for a browser-like TLS fingerprint.\n"
-        "Install it with:  python -m pip install curl_cffi"
+        "Install the dependencies with:\n"
+        "  python -m pip install -r requirements.txt"
     ) from exc
 
-_CFFI_ERRORS = tuple(
-    getattr(cffi_requests, name)
-    for name in ("RequestsError", "RequestException")
-    if hasattr(cffi_requests, name)
+_cffi_errors = tuple(
+    exc
+    for exc in (
+        getattr(cffi_requests, "RequestsError", None),
+        getattr(cffi_requests, "RequestException", None),
+    )
+    if exc is not None
 )
-NETWORK_ERRORS = (requests.RequestException,) + _CFFI_ERRORS
+NETWORK_ERRORS = (requests.RequestException,) + _cffi_errors
 
 # The correct package is "websocket-client" (its module is also named
 # "websocket"). If the legacy gevent "websocket" package is installed, it
 # shadows this module and lacks create_connection, so fail fast with the fix.
 try:
     from websocket import (
-        create_connection,
         WebSocketException,
         WebSocketTimeoutException,
+        create_connection,
     )
 except ImportError as exc:
     raise SystemExit(
@@ -80,201 +83,121 @@ except ImportError as exc:
 # ---------------------------------------------------------------------------
 
 API_BASE = "https://discord.com/api/v9"
+REQUEST_TIMEOUT = 30
+QR_LOGIN_TIMEOUT = 300  # seconds to wait for a phone scan
 
-# Optional outbound proxy. Leave empty for no proxy. Useful only if your own
-# IP has been flagged by Discord (use a clean residential proxy in that case).
-PROXY = ""
+# Optional outbound proxy (e.g. "http://127.0.0.1:8080"). Leave unset unless
+# your own IP has been flagged by Discord.
+PROXY = os.environ.get("TOKEN_RETRIEVER_PROXY", "").strip()
 
 
 def _proxies():
     """Return proxy kwargs for HTTP clients, or None when disabled."""
     return {"http": PROXY, "https": PROXY} if PROXY else None
 
+
 # Discord desktop client identity (fallback values, current as of 2026-12-28).
 # refresh_identity() updates these dynamically from Discord's public update
-# manifest and the /app bundle. Emulating the desktop client (not Chrome) keeps
-# the headers consistent with where the token actually comes from.
-DISCORD_IDENTITY = {
-    "client_build_number": 700817,
-    "native_build_number": 101988,
-    "client_version": "1.0.9275",
-    "os_version": "10.0.19045",
-    "os_sdk_version": "19045",
-    "os_arch": "x64",
-    "app_arch": "x64",
-    "os_build_revision": "5737",
-    "system_locale": "en-US",
-    "browser_version": "44.13.2",        # Electron version
-    "chrome_version": "152.0.7977.169",  # embedded Chromium version
-    "release_channel": "stable",
-    "os": "Windows",
-    "browser": "Discord Client",
-}
+# manifest and the /app bundle. Emulating the desktop client (not Chrome)
+# keeps the headers consistent with where the token actually comes from.
+@dataclass
+class ClientIdentity:
+    client_build_number: int = 700817
+    native_build_number: int = 101988
+    client_version: str = "1.0.9275"
+    os_version: str = "10.0.19045"
+    os_sdk_version: str = "19045"
+    os_arch: str = "x64"
+    app_arch: str = "x64"
+    os_build_revision: str = "5737"
+    system_locale: str = "en-US"
+    browser_version: str = "44.13.2"        # Electron version
+    chrome_version: str = "152.0.7977.169"  # embedded Chromium version
+    release_channel: str = "stable"
+    os: str = "Windows"
+    browser: str = "Discord Client"
+
+    def user_agent(self):
+        """Build the Electron desktop User-Agent from this identity."""
+        return (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) "
+            f"discord/{self.client_version} "
+            f"Chrome/{self.chrome_version} "
+            f"Electron/{self.browser_version} Safari/537.36"
+        )
+
+    def headers(self):
+        """Build the REST headers (UA + client hints + x-super-properties)."""
+        super_properties = {
+            "os": self.os,
+            "browser": self.browser,
+            "release_channel": self.release_channel,
+            "client_version": self.client_version,
+            "os_version": self.os_version,
+            "os_version_is_release": True,
+            "os_sdk_version": self.os_sdk_version,
+            "os_arch": self.os_arch,
+            "app_arch": self.app_arch,
+            "system_locale": self.system_locale,
+            "has_client_mods": False,
+            "client_launch_id": None,
+            "browser_user_agent": self.user_agent(),
+            "browser_version": self.browser_version,
+            "os_build_revision": self.os_build_revision,
+            "client_build_number": self.client_build_number,
+            "native_build_number": self.native_build_number,
+            "client_event_source": None,
+            "launch_signature": None,
+            "client_heartbeat_session_id": None,
+            "client_app_state": "focused",
+        }
+        chrome_major = self.chrome_version.split(".")[0]
+        return {
+            "content-type": "application/json",
+            "user-agent": self.user_agent(),
+            "x-super-properties": base64.b64encode(
+                json.dumps(super_properties).encode()
+            ).decode(),
+            "sec-ch-ua": f'"Not?A_Brand";v="24", "Chromium";v="{chrome_major}"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
+        }
 
 
-def _make_user_agent(identity):
-    """Build the Electron desktop User-Agent from an identity dict."""
-    return (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) "
-        f"discord/{identity['client_version']} "
-        f"Chrome/{identity['chrome_version']} "
-        f"Electron/{identity['browser_version']} Safari/537.36"
-    )
+_identity = ClientIdentity()
+_identity_lock = threading.Lock()
 
 
-def _make_super_properties(identity):
-    """Build the desktop client's x-super-properties JSON payload."""
-    return {
-        "os": identity["os"],
-        "browser": identity["browser"],
-        "release_channel": identity["release_channel"],
-        "client_version": identity["client_version"],
-        "os_version": identity["os_version"],
-        "os_version_is_release": True,
-        "os_sdk_version": identity["os_sdk_version"],
-        "os_arch": identity["os_arch"],
-        "app_arch": identity["app_arch"],
-        "system_locale": identity["system_locale"],
-        "has_client_mods": False,
-        "client_launch_id": None,
-        "browser_user_agent": _make_user_agent(identity),
-        "browser_version": identity["browser_version"],
-        "os_build_revision": identity["os_build_revision"],
-        "client_build_number": identity["client_build_number"],
-        "native_build_number": identity["native_build_number"],
-        "client_event_source": None,
-        "launch_signature": None,
-        "client_heartbeat_session_id": None,
-        "client_app_state": "focused",
-    }
-
-
-def _make_headers(identity):
-    """Build the REST headers (UA + client hints + x-super-properties)."""
-    chrome_major = identity["chrome_version"].split(".")[0]
-    return {
-        "content-type": "application/json",
-        "user-agent": _make_user_agent(identity),
-        "x-super-properties": base64.b64encode(
-            json.dumps(_make_super_properties(identity)).encode()
-        ).decode(),
-        "sec-ch-ua": f'"Not?A_Brand";v="24", "Chromium";v="{chrome_major}"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Windows"',
-    }
-
-
-HEADERS = _make_headers(DISCORD_IDENTITY)
-USER_AGENT = _make_user_agent(DISCORD_IDENTITY)
+def _current_identity():
+    with _identity_lock:
+        return _identity
 
 
 class LoginError(Exception):
     """Raised when Discord rejects a login or another step in the flow."""
 
 
+class CaptchaError(LoginError):
+    """Discord demanded a CAPTCHA; the caller may fall back to a browser."""
+
+
+class _QrTimeout(Exception):
+    """Internal: no phone scan arrived within QR_LOGIN_TIMEOUT."""
+
+
 # ---------------------------------------------------------------------------
 # REST helpers
 # ---------------------------------------------------------------------------
 
-def discord_login(email, password, mfa_code=None):
-    """Log in with email/password and return the account token.
-
-    The token is returned straight from Discord's own login response, which
-    avoids the token-rotation problem caused by pulling a live session token
-    out of the browser's DevTools.
-    """
-    body = {
-        "login": email,
-        "password": password,
-        "undelete": False,
-        "captcha_key": None,
-        "login_source": None,
-        "gift_code_sku_id": None,
-    }
-    try:
-        response = cffi_requests.post(
-            f"{API_BASE}/auth/login",
-            json=body,
-            headers=HEADERS,
-            timeout=30,
-            impersonate="chrome",
-            proxies=_proxies(),
-        )
-    except NETWORK_ERRORS as exc:
-        raise LoginError(f"Network error while logging in: {exc}") from exc
-
-    data = _safe_json(response)
-    _raise_for_captcha(data)
-
-    if "token" in data:
-        return data["token"]
-
-    # Accounts with 2FA enabled don't return a token immediately; Discord
-    # hands back a one-time ticket that must be completed with the TOTP code.
-    if data.get("mfa") is True:
-        ticket = data.get("ticket")
-        if not mfa_code:
-            raise LoginError(
-                "This account has two-factor authentication (2FA) enabled. "
-                "Enter the 6-digit code from your authenticator app and try again."
-            )
-        return _complete_mfa(ticket, mfa_code)
-
-    message = data.get("message") or data.get("errors") or str(data)
-    raise LoginError(f"Login failed: {message}")
-
-
-def _complete_mfa(ticket, mfa_code):
-    """Exchange a 2FA ticket + TOTP code for the account token."""
-    body = {
-        "code": mfa_code,
-        "ticket": ticket,
-        "gift_code_sku_id": None,
-        "login_source": None,
-    }
-    try:
-        response = cffi_requests.post(
-            f"{API_BASE}/auth/mfa/totp",
-            json=body,
-            headers=HEADERS,
-            timeout=30,
-            impersonate="chrome",
-            proxies=_proxies(),
-        )
-    except NETWORK_ERRORS as exc:
-        raise LoginError(f"Network error during 2FA: {exc}") from exc
-
-    data = _safe_json(response)
-    _raise_for_captcha(data)
-
-    if "token" in data:
-        return data["token"]
-
-    message = data.get("message") or data.get("errors") or str(data)
-    raise LoginError(f"Two-factor authentication failed: {message}")
-
-
-def get_self_user(token):
-    """Return (user_dict, error_string) for a token via the @me endpoint."""
-    try:
-        response = cffi_requests.get(
-            f"{API_BASE}/users/@me",
-            headers={**HEADERS, "authorization": token},
-            timeout=30,
-            impersonate="chrome",
-            proxies=_proxies(),
-        )
-    except NETWORK_ERRORS as exc:
-        return None, f"Network error: {exc}"
-
-    if response.status_code == 401:
-        return None, "Invalid token (401 Unauthorized)."
-
-    data = _safe_json(response)
-    if "id" in data:
-        return data, None
-    return None, str(data)
+def _http(method, path, **kwargs):
+    """Send a request to Discord with the desktop-client fingerprint."""
+    kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+    kwargs.setdefault("impersonate", "chrome")
+    kwargs.setdefault("proxies", _proxies())
+    kwargs.setdefault("headers", _current_identity().headers())
+    url = API_BASE + path if path.startswith("/") else path
+    return cffi_requests.request(method, url, **kwargs)
 
 
 def _safe_json(response):
@@ -286,12 +209,96 @@ def _safe_json(response):
 
 def _raise_for_captcha(data):
     """Translate Discord's captcha-challenge responses into a clear error."""
-    if "captcha_key" in data or data.get("captcha_sitekey"):
-        raise LoginError(
+    if isinstance(data, dict) and ("captcha_key" in data or data.get("captcha_sitekey")):
+        raise CaptchaError(
             "Discord asked for a CAPTCHA (this usually means the current IP "
             "has been flagged). Try again later or from a different network."
         )
 
+
+def _post_json(path, body, what="request"):
+    """POST JSON to Discord and return the parsed response body."""
+    try:
+        response = _http("POST", path, json=body)
+    except NETWORK_ERRORS as exc:
+        raise LoginError(f"Network error during {what}: {exc}") from exc
+    data = _safe_json(response)
+    _raise_for_captcha(data)
+    return data
+
+
+def discord_login(email, password, mfa_code=None):
+    """Log in with email/password and return the account token.
+
+    The token is returned straight from Discord's own login response, which
+    avoids the token-rotation problem caused by pulling a live session
+    token out of the browser's DevTools.
+    """
+    body = {
+        "login": email,
+        "password": password,
+        "undelete": False,
+        "captcha_key": None,
+        "login_source": None,
+        "gift_code_sku_id": None,
+    }
+    data = _post_json("/auth/login", body, what="login")
+
+    if data.get("token"):
+        return data["token"]
+
+    # Accounts with 2FA enabled don't return a token immediately; Discord
+    # hands back a one-time ticket that must be completed with the TOTP code.
+    if data.get("mfa") is True:
+        if not mfa_code:
+            raise LoginError(
+                "This account has two-factor authentication (2FA) enabled. "
+                "Enter the 6-digit code from your authenticator app and try again."
+            )
+        return _complete_mfa(data.get("ticket"), mfa_code)
+
+    raise LoginError(f"Login failed: {data.get('message') or data}")
+
+
+def _complete_mfa(ticket, mfa_code):
+    """Exchange a 2FA ticket + TOTP code for the account token."""
+    body = {
+        "code": mfa_code,
+        "ticket": ticket,
+        "gift_code_sku_id": None,
+        "login_source": None,
+    }
+    data = _post_json("/auth/mfa/totp", body, what="2FA")
+    if data.get("token"):
+        return data["token"]
+    raise LoginError(
+        f"Two-factor authentication failed: {data.get('message') or data}"
+    )
+
+
+def get_self_user(token):
+    """Return (user_dict, error_string) for a token via the @me endpoint."""
+    headers = {**_current_identity().headers(), "Authorization": token}
+    try:
+        response = _http("GET", "/users/@me", headers=headers)
+    except NETWORK_ERRORS as exc:
+        return None, f"Network error: {exc}"
+
+    if response.status_code == 401:
+        return None, "Invalid token (401 Unauthorized)."
+
+    data = _safe_json(response)
+    if isinstance(data, dict) and data.get("id"):
+        return data, None
+    message = data.get("message") if isinstance(data, dict) else None
+    return None, message or (
+        f"Unexpected response from Discord (HTTP {response.status_code})."
+    )
+
+
+# ---------------------------------------------------------------------------
+# QR remote-auth helpers
+# ---------------------------------------------------------------------------
 
 # Discord's remote-auth flow encrypts every secret (the handshake nonce, the
 # scanned user payload, and the final token) with the locally generated RSA
@@ -308,19 +315,34 @@ def _rsa_decrypt(private_key, b64_string):
     return private_key.decrypt(base64.b64decode(b64_string), _OAEP_PADDING)
 
 
+def exchange_ticket(ticket, private_key):
+    """Exchange a remote-auth ticket for an encrypted token, then decrypt it."""
+    data = _post_json(
+        "/users/@me/remote-auth/login",
+        {"ticket": ticket},
+        what="ticket exchange",
+    )
+    encrypted = data.get("encrypted_token") if isinstance(data, dict) else None
+    if not encrypted:
+        detail = data.get("message") if isinstance(data, dict) else None
+        raise LoginError(f"Ticket exchange failed: {detail or data}")
+    return _rsa_decrypt(private_key, encrypted).decode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Client identity refresh
+# ---------------------------------------------------------------------------
+
 def _scrape_web_build_number():
     """Best-effort scrape of the current web client_build_number from /app.
 
-    Discord embeds the build number in one of its JS bundles. Returns an int,
-    or None if the page layout or bundle format changed.
+    Discord embeds the build number in one of its JS bundles. Returns an
+    int, or None if the page layout or bundle format changed.
     """
+    headers = {"user-agent": _current_identity().user_agent()}
     try:
-        page = cffi_requests.get(
-            "https://discord.com/app",
-            headers={"user-agent": USER_AGENT},
-            timeout=10,
-            impersonate="chrome",
-            proxies=_proxies(),
+        page = _http(
+            "GET", "https://discord.com/app", headers=headers, timeout=10
         )
         page.raise_for_status()
     except NETWORK_ERRORS:
@@ -328,10 +350,11 @@ def _scrape_web_build_number():
 
     asset_hashes = re.findall(r"/assets/([0-9A-Za-z._-]+)\.js", page.text)
     for asset_hash in reversed(asset_hashes[-3:]):
-        url = f"https://discord.com/assets/{asset_hash}.js"
         try:
-            bundle = cffi_requests.get(
-                url, timeout=10, impersonate="chrome", proxies=_proxies()
+            bundle = _http(
+                "GET",
+                f"https://discord.com/assets/{asset_hash}.js",
+                timeout=10,
             ).text
         except NETWORK_ERRORS:
             continue
@@ -348,16 +371,16 @@ def _scrape_web_build_number():
 def refresh_identity():
     """Refresh the desktop client identity from Discord's public endpoints.
 
-    Fetches the current client_version + native_build_number from the update
-    manifest and the client_build_number from the /app bundle. Any failure
-    leaves the hardcoded DISCORD_IDENTITY fallback untouched.
+    Fetches the current client_version + native_build_number from the
+    update manifest and the client_build_number from the /app bundle. Any
+    failure leaves the hardcoded ClientIdentity fallback untouched.
     """
-    global HEADERS, USER_AGENT
+    global _identity
 
-    identity = dict(DISCORD_IDENTITY)
-
+    identity = ClientIdentity()
     try:
-        response = cffi_requests.get(
+        response = _http(
+            "GET",
             "https://updates.discord.com/distributions/app/manifests/latest",
             params={
                 "channel": "stable",
@@ -366,35 +389,38 @@ def refresh_identity():
                 "install_id": "anything",
             },
             timeout=10,
-            impersonate="chrome",
-            proxies=_proxies(),
         )
         manifest = response.json()
-        host_version = manifest.get("full", {}).get("host_version")
+        host_version = (manifest.get("full") or {}).get("host_version")
         if host_version and len(host_version) >= 3:
-            identity["client_version"] = ".".join(str(part) for part in host_version[:3])
+            identity.client_version = ".".join(
+                str(part) for part in host_version[:3]
+            )
         native = manifest.get("metadata_version")
         if isinstance(native, int):
-            identity["native_build_number"] = native
-    except NETWORK_ERRORS:
-        pass
-    except ValueError:
+            identity.native_build_number = native
+    except (NETWORK_ERRORS, ValueError, AttributeError):
         pass
 
     build = _scrape_web_build_number()
     if build:
-        identity["client_build_number"] = build
+        identity.client_build_number = build
 
-    HEADERS = _make_headers(identity)
-    USER_AGENT = _make_user_agent(identity)
+    with _identity_lock:
+        _identity = identity
+    return identity
 
+
+# ---------------------------------------------------------------------------
+# Browser fallback (Playwright)
+# ---------------------------------------------------------------------------
 
 def _await_token(page, timeout_seconds=300):
     """Poll Discord's page for the auth token until login completes.
 
     Captures the token either from a Discord auth response body (covers
-    email/password, 2FA, and passkey logins) or from localStorage (needed for
-    the QR remote-auth flow, whose token is decrypted client-side).
+    email/password, 2FA, and passkey logins) or from localStorage (needed
+    for the QR remote-auth flow, whose token is decrypted client-side).
     Returns the token, or None on timeout.
     """
     captured = {}
@@ -418,29 +444,34 @@ def _await_token(page, timeout_seconds=300):
             return captured["token"]
         try:
             token = page.evaluate(
-                "() => { try { return localStorage.getItem('token'); } catch (e) { return null; } }"
+                "() => { try { return localStorage.getItem('token'); }"
+                " catch (e) { return null; } }"
             )
         except Exception:
             token = None
         if token:
             return token
-        page.wait_for_timeout(500)
+        try:
+            page.wait_for_timeout(250)
+        except Exception:
+            return None  # page/browser was closed
     return None
 
 
-def _browser_login(email=None, password=None):
+def _browser_login(email=None, password=None, qr=False):
     """Log in through a real Chromium browser and capture the token.
 
-    Opens discord.com/login, optionally autofills credentials, then polls
-    localStorage until Discord stores a token (the user finishes the login).
-    Returns the token, or None on timeout/cancellation.
+    Opens discord.com/login, optionally autofills credentials (or clicks
+    the QR button when qr=True), then polls until Discord stores a token —
+    the user finishes the login in the browser window. Returns the token,
+    or None on timeout/cancellation.
     """
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
         raise LoginError(
-            "Playwright is required for browser login.\n"
-            "Install it with:\n"
+            "Playwright is required for the browser fallback, but isn't "
+            "installed.\nInstall it with:\n"
             "  python -m pip install playwright\n"
             "  python -m playwright install chromium"
         ) from exc
@@ -450,157 +481,213 @@ def _browser_login(email=None, password=None):
             headless=False,
             proxy={"server": PROXY} if PROXY else None,
         )
-        page = browser.new_page()
-        page.goto("https://discord.com/login", wait_until="domcontentloaded")
-        if email and password:
-            try:
-                page.fill("input[name='email']", email)
-                page.fill("input[name='password']", password)
-                page.click("button[type='submit']")
-            except Exception:
-                pass  # let the user log in manually if selectors changed
-
-        token = _await_token(page)
-        browser.close()
-        return token
-
-
-def _browser_qr_login():
-    """Open discord.com/login for QR login and capture the token from storage."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError as exc:
-        raise LoginError(
-            "Playwright is required for browser QR login.\n"
-            "Install it with:\n"
-            "  python -m pip install playwright\n"
-            "  python -m playwright install chromium"
-        ) from exc
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=False,
-            proxy={"server": PROXY} if PROXY else None,
-        )
-        page = browser.new_page()
-        page.goto("https://discord.com/login", wait_until="domcontentloaded")
         try:
-            page.click("text=Login with QR Code")
-        except Exception:
-            pass  # the user can click the QR button manually
+            page = browser.new_page()
+            page.goto("https://discord.com/login", wait_until="domcontentloaded")
+            if qr:
+                try:
+                    page.click("text=Login with QR Code")
+                except Exception:
+                    pass  # the user can click the QR button manually
+            elif email and password:
+                try:
+                    page.fill("input[name='email']", email)
+                    page.fill("input[name='password']", password)
+                    page.click("button[type='submit']")
+                except Exception:
+                    pass  # let the user log in manually if selectors changed
+            return _await_token(page)
+        finally:
+            browser.close()
 
-        token = _await_token(page)
-        browser.close()
-        return token
+
+def _mask_token(token):
+    """Short masked form of a token for display in the history list."""
+    if len(token) > 14:
+        return f"{token[:6]}••••••{token[-4:]}"
+    return "••••••"
 
 
 # ---------------------------------------------------------------------------
 # GUI
 # ---------------------------------------------------------------------------
 
+_STATUS_COLORS = {
+    "info": "#202124",
+    "busy": "#1a5fb4",
+    "success": "#137333",
+    "error": "#b3261e",
+}
+
+
+def _set_readonly_text(widget, content):
+    widget.config(state="normal")
+    widget.delete("1.0", "end")
+    widget.insert("1.0", content)
+    widget.see("1.0")
+    widget.config(state="disabled")
+
+
 class TokenApp:
     """Tkinter application for retrieving a user's own Discord token."""
 
     def __init__(self, root):
         self.root = root
-        self.root.title("Discord Token Retriever")
-        self.root.geometry("720x560")
-        self.root.minsize(620, 480)
+        root.title("Discord Token Retriever")
+        root.geometry("820x660")
+        root.minsize(700, 540)
+        try:
+            style = ttk.Style(root)
+            if "clam" in style.theme_names():
+                style.theme_use("clam")
+        except tk.TclError:
+            pass
 
         # Messages from worker threads are pushed here and consumed by the
         # Tk thread via root.after polling (Tk widgets are not thread-safe).
         self.events = queue.Queue()
-        self._current_token = None
-        self._token_source = "login"
+        self._login_token = None
+        self._qr_token = None
+        self._history = []  # list of (token, source), kept in memory only
         self._qr_stop = threading.Event()
         self._qr_ws = None
+        self._status_labels = {}
 
         self._build_ui()
-        self.root.after(100, self._poll_events)
+        root.after(100, self._poll_events)
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # -- UI construction ----------------------------------------------------
 
     def _build_ui(self):
-        banner = ttk.Label(
+        banner = tk.Label(
             self.root,
             text=(
-                "Retrieves ONLY your own token. Nothing is logged or saved.\n"
-                "Using self tokens may violate Discord ToS - use at your own risk."
+                "Retrieves ONLY your own token. Nothing is logged, saved, "
+                "or sent anywhere.\nUsing self tokens may violate Discord's "
+                "Terms of Service — use at your own risk."
             ),
+            bg="#fff1cf",
+            fg="#7a5200",
+            font=("Segoe UI", 10, "bold"),
             justify="center",
-            padding=(8, 8),
+            padx=10,
+            pady=8,
         )
-        banner.pack(fill="x")
+        banner.pack(fill="x", padx=10, pady=(10, 0))
 
         notebook = ttk.Notebook(self.root)
-        notebook.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        notebook.pack(fill="both", expand=True, padx=10, pady=(8, 10))
 
         self._build_login_tab(notebook)
         self._build_qr_tab(notebook)
         self._build_check_tab(notebook)
+        self._build_history_tab(notebook)
+
+    def _make_status_label(self, parent, scope, initial):
+        label = tk.Label(
+            parent, text=initial, anchor="w", justify="left", wraplength=700
+        )
+        self._status_labels[scope] = label
+        return label
+
+    def _set_status(self, scope, text, level="info"):
+        label = self._status_labels.get(scope)
+        if label is not None:
+            label.config(
+                text=text,
+                fg=_STATUS_COLORS.get(level, _STATUS_COLORS["info"]),
+            )
+
+    def _make_text(self, parent, height, font=("Consolas", 10), wrap="word"):
+        return tk.Text(
+            parent, height=height, wrap=wrap, font=font, state="disabled"
+        )
 
     def _build_login_tab(self, notebook):
-        frame = ttk.Frame(notebook, padding=12)
+        frame = ttk.Frame(notebook, padding=14)
         notebook.add(frame, text="Email / Password")
 
         self.email_var = tk.StringVar()
         self.password_var = tk.StringVar()
         self.mfa_var = tk.StringVar()
-        self.login_status_var = tk.StringVar(value="Enter your credentials.")
 
-        ttk.Label(frame, text="Email").grid(row=0, column=0, sticky="w", pady=4)
-        ttk.Entry(frame, textvariable=self.email_var, width=46).grid(
-            row=0, column=1, sticky="we", pady=4
+        ttk.Label(frame, text="Email").grid(row=0, column=0, sticky="w", pady=5)
+        self.email_entry = ttk.Entry(
+            frame, textvariable=self.email_var, width=48
+        )
+        self.email_entry.grid(row=0, column=1, sticky="ew", pady=5)
+
+        ttk.Label(frame, text="Password").grid(
+            row=1, column=0, sticky="w", pady=5
+        )
+        self.password_entry = ttk.Entry(
+            frame, textvariable=self.password_var, show="•", width=48
+        )
+        self.password_entry.grid(row=1, column=1, sticky="ew", pady=5)
+        self.password_toggle_btn = ttk.Button(
+            frame,
+            text="Show",
+            width=8,
+            command=lambda: self._toggle_visibility(
+                self.password_entry, self.password_toggle_btn
+            ),
+        )
+        self.password_toggle_btn.grid(
+            row=1, column=2, sticky="w", padx=(8, 0), pady=5
         )
 
-        ttk.Label(frame, text="Password").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(frame, textvariable=self.password_var, show="*", width=46).grid(
-            row=1, column=1, sticky="we", pady=4
+        ttk.Label(frame, text="2FA code").grid(
+            row=2, column=0, sticky="w", pady=5
         )
-
-        ttk.Label(frame, text="2FA code (optional)").grid(
-            row=2, column=0, sticky="w", pady=4
-        )
-        ttk.Entry(frame, textvariable=self.mfa_var, width=12).grid(
-            row=2, column=1, sticky="w", pady=4
-        )
+        mfa_row = ttk.Frame(frame)
+        mfa_row.grid(row=2, column=1, sticky="w", pady=5)
+        self.mfa_entry = ttk.Entry(mfa_row, textvariable=self.mfa_var, width=14)
+        self.mfa_entry.pack(side="left")
+        ttk.Label(
+            mfa_row,
+            text="optional — 6 digits from your authenticator app",
+        ).pack(side="left", padx=(10, 0))
 
         button_row = ttk.Frame(frame)
-        button_row.grid(row=3, column=0, columnspan=2, sticky="we", pady=8)
+        button_row.grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(10, 4)
+        )
         self.login_btn = ttk.Button(
             button_row, text="Get Token", command=self._start_login
         )
         self.login_btn.pack(side="left")
         self.copy_btn = ttk.Button(
-            button_row, text="Copy Token", command=self._copy_token, state="disabled"
+            button_row,
+            text="Copy Token",
+            command=lambda: self._copy_token(scope="login"),
+            state="disabled",
         )
         self.copy_btn.pack(side="left", padx=8)
 
-        ttk.Label(frame, textvariable=self.login_status_var, wraplength=560).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=4
-        )
+        self._make_status_label(
+            frame, "login", "Enter your credentials, then click 'Get Token'."
+        ).grid(row=4, column=0, columnspan=3, sticky="ew", pady=4)
 
         ttk.Label(frame, text="Your token:").grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=(8, 2)
+            row=5, column=0, columnspan=3, sticky="w", pady=(10, 2)
         )
-        self.result_text = tk.Text(
-            frame, height=4, wrap="word", font=("Consolas", 10), state="disabled"
-        )
-        self.result_text.grid(row=6, column=0, columnspan=2, sticky="nsew")
+        self.result_text = self._make_text(frame, height=3)
+        self.result_text.grid(row=6, column=0, columnspan=3, sticky="nsew")
 
         frame.columnconfigure(1, weight=1)
         frame.rowconfigure(6, weight=1)
 
+        for entry in (self.email_entry, self.password_entry, self.mfa_entry):
+            entry.bind("<Return>", lambda _event: self._start_login())
+        self.email_entry.focus_set()
+
     def _build_qr_tab(self, notebook):
-        frame = ttk.Frame(notebook, padding=12)
+        frame = ttk.Frame(notebook, padding=14)
         notebook.add(frame, text="QR Login")
 
-        self.qr_status_var = tk.StringVar(
-            value="Click 'Start QR Login' and scan with the Discord mobile app."
-        )
-
         button_row = ttk.Frame(frame)
-        button_row.pack(fill="x", pady=(0, 8))
+        button_row.pack(fill="x", pady=(0, 6))
         self.qr_start_btn = ttk.Button(
             button_row, text="Start QR Login", command=self._start_qr
         )
@@ -610,383 +697,635 @@ class TokenApp:
         )
         self.qr_cancel_btn.pack(side="left", padx=8)
         self.qr_copy_btn = ttk.Button(
-            button_row, text="Copy Token", command=self._copy_token, state="disabled"
+            button_row,
+            text="Copy Token",
+            command=lambda: self._copy_token(scope="qr"),
+            state="disabled",
         )
         self.qr_copy_btn.pack(side="left")
 
-        ttk.Label(frame, textvariable=self.qr_status_var, wraplength=560).pack(
-            fill="x", pady=4
-        )
+        ttk.Label(
+            frame,
+            text=(
+                "1. Click 'Start QR Login'.  "
+                "2. Scan the QR code with the Discord mobile app "
+                "(Settings → Scan QR Code).  "
+                "3. Approve the login on your phone."
+            ),
+            wraplength=700,
+        ).pack(fill="x", pady=2)
 
+        self._make_status_label(
+            frame, "qr", "Click 'Start QR Login' to begin."
+        ).pack(fill="x", pady=4)
+
+        qr_frame = ttk.Frame(frame)
+        qr_frame.pack(fill="both", expand=True, pady=(6, 0))
         self.qr_text = tk.Text(
-            frame, height=26, wrap="none", font=("Consolas", 9), state="disabled"
+            qr_frame,
+            height=24,
+            wrap="none",
+            font=("Consolas", 8),
+            state="disabled",
         )
-        self.qr_text.pack(fill="both", expand=True, pady=(6, 0))
+        vbar = ttk.Scrollbar(
+            qr_frame, orient="vertical", command=self.qr_text.yview
+        )
+        hbar = ttk.Scrollbar(
+            qr_frame, orient="horizontal", command=self.qr_text.xview
+        )
+        self.qr_text.config(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+        self.qr_text.grid(row=0, column=0, sticky="nsew")
+        vbar.grid(row=0, column=1, sticky="ns")
+        hbar.grid(row=1, column=0, sticky="ew")
+        qr_frame.rowconfigure(0, weight=1)
+        qr_frame.columnconfigure(0, weight=1)
 
     def _build_check_tab(self, notebook):
-        frame = ttk.Frame(notebook, padding=12)
+        frame = ttk.Frame(notebook, padding=14)
         notebook.add(frame, text="Token Check")
 
         self.check_token_var = tk.StringVar()
-        self.check_status_var = tk.StringVar(
-            value="Paste an existing token to verify it and see the account."
+
+        ttk.Label(frame, text="Token").grid(row=0, column=0, sticky="w", pady=5)
+        self.check_entry = ttk.Entry(
+            frame, textvariable=self.check_token_var, show="•", width=56
+        )
+        self.check_entry.grid(row=0, column=1, sticky="ew", pady=5)
+        entry_btns = ttk.Frame(frame)
+        entry_btns.grid(row=0, column=2, sticky="w", padx=(8, 0), pady=5)
+        ttk.Button(
+            entry_btns,
+            text="Paste",
+            width=8,
+            command=lambda: self._paste_into(self.check_entry),
+        ).pack(side="left")
+        self.check_toggle_btn = ttk.Button(
+            entry_btns,
+            text="Show",
+            width=8,
+            command=lambda: self._toggle_visibility(
+                self.check_entry, self.check_toggle_btn
+            ),
+        )
+        self.check_toggle_btn.pack(side="left", padx=(6, 0))
+
+        self.check_btn = ttk.Button(
+            frame, text="Check Token", command=self._start_check
+        )
+        self.check_btn.grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(10, 4)
         )
 
-        ttk.Label(frame, text="Token").grid(row=0, column=0, sticky="w", pady=4)
-        ttk.Entry(frame, textvariable=self.check_token_var, width=60).grid(
-            row=0, column=1, sticky="we", pady=4
+        self._make_status_label(
+            frame,
+            "check",
+            "Paste a token to verify it and see which account it belongs to.",
+        ).grid(row=2, column=0, columnspan=3, sticky="ew", pady=4)
+
+        ttk.Label(frame, text="Account details:").grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(10, 2)
         )
-
-        self.check_btn = ttk.Button(frame, text="Check", command=self._start_check)
-        self.check_btn.grid(row=1, column=0, columnspan=2, sticky="w", pady=8)
-
-        ttk.Label(frame, textvariable=self.check_status_var, wraplength=560).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=4
+        self.check_details_text = self._make_text(frame, height=6)
+        self.check_details_text.grid(
+            row=4, column=0, columnspan=3, sticky="ew"
         )
 
         frame.columnconfigure(1, weight=1)
+        self.check_entry.bind("<Return>", lambda _event: self._start_check())
 
-    # -- Event loop between worker threads and the Tk thread -----------------
+    def _build_history_tab(self, notebook):
+        frame = ttk.Frame(notebook, padding=14)
+        notebook.add(frame, text="Token History")
+
+        ttk.Label(
+            frame,
+            text=(
+                "Tokens retrieved during this session. Kept in memory "
+                "only — never saved to disk. Double-click an entry to copy it."
+            ),
+            wraplength=700,
+        ).pack(fill="x", pady=(0, 8))
+
+        list_frame = ttk.Frame(frame)
+        list_frame.pack(fill="both", expand=True)
+        self.history_list = tk.Listbox(
+            list_frame, font=("Consolas", 10), activestyle="dotbox"
+        )
+        vbar = ttk.Scrollbar(
+            list_frame, orient="vertical", command=self.history_list.yview
+        )
+        self.history_list.config(yscrollcommand=vbar.set)
+        self.history_list.grid(row=0, column=0, sticky="nsew")
+        vbar.grid(row=0, column=1, sticky="ns")
+        list_frame.rowconfigure(0, weight=1)
+        list_frame.columnconfigure(0, weight=1)
+        self.history_list.bind(
+            "<Double-Button-1>",
+            lambda _event: self._copy_selected_history(),
+        )
+
+        button_row = ttk.Frame(frame)
+        button_row.pack(fill="x", pady=(10, 4))
+        ttk.Button(
+            button_row, text="Copy Selected", command=self._copy_selected_history
+        ).pack(side="left")
+        ttk.Button(
+            button_row, text="Clear History", command=self._clear_history
+        ).pack(side="left", padx=8)
+        self.history_count_label = ttk.Label(button_row, text="0 tokens")
+        self.history_count_label.pack(side="left", padx=(8, 0))
+
+        self._make_status_label(frame, "history", "").pack(fill="x", pady=2)
+
+    # -- Small widget helpers -------------------------------------------------
+
+    def _toggle_visibility(self, entry, button):
+        if entry.cget("show"):
+            entry.config(show="")
+            button.config(text="Hide")
+        else:
+            entry.config(show="•")
+            button.config(text="Show")
+
+    def _paste_into(self, entry):
+        try:
+            content = self.root.clipboard_get()
+        except tk.TclError:
+            return
+        entry.delete(0, "end")
+        entry.insert(0, content.strip())
+        entry.focus_set()
+
+    def _set_login_busy(self, busy):
+        self.login_btn.config(state="disabled" if busy else "normal")
+
+    def _set_qr_busy(self, busy):
+        self.qr_start_btn.config(state="disabled" if busy else "normal")
+        self.qr_cancel_btn.config(state="normal" if busy else "disabled")
+
+    def _set_check_busy(self, busy):
+        self.check_btn.config(state="disabled" if busy else "normal")
+
+    def _copy_to_clipboard(self, token):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(token)
+        self.root.update_idletasks()
+
+    def _copy_token(self, scope="login"):
+        token = self._qr_token if scope == "qr" else self._login_token
+        if not token:
+            return
+        self._copy_to_clipboard(token)
+        self._set_status(scope, "Token copied to clipboard.", "success")
+
+    def _on_close(self):
+        self._qr_stop.set()
+        self._close_qr_socket()
+        self.root.destroy()
+
+    # -- Token history ---------------------------------------------------------
+
+    def _add_to_history(self, token, source):
+        self._history.append((token, source))
+        stamp = time.strftime("%H:%M:%S")
+        self.history_list.insert(
+            "end", f"{stamp}  [{source}]  {_mask_token(token)}"
+        )
+        self.history_list.see("end")
+        self._update_history_count()
+
+    def _update_history_count(self):
+        count = len(self._history)
+        self.history_count_label.config(
+            text=f"{count} token{'s' if count != 1 else ''}"
+        )
+
+    def _copy_selected_history(self):
+        selection = self.history_list.curselection()
+        if not selection or selection[0] >= len(self._history):
+            self._set_status(
+                "history", "Select a token from the list first.", "error"
+            )
+            return
+        token = self._history[selection[0]][0]
+        self._copy_to_clipboard(token)
+        self._set_status("history", "Token copied to clipboard.", "success")
+
+    def _clear_history(self):
+        self._history.clear()
+        self.history_list.delete(0, "end")
+        self._update_history_count()
+        self._set_status("history", "History cleared.", "info")
+
+    # -- Event loop between worker threads and the Tk thread -------------------
 
     def _poll_events(self):
         try:
             while True:
                 event = self.events.get_nowait()
-                kind = event[0]
-                if kind == "token":
-                    self._show_token(event[1], event[2])
-                elif kind == "error":
-                    self._show_error(event[1])
-                elif kind == "error_check":
-                    self._show_check_error(event[1])
-                elif kind == "status":
-                    self._set_status(event[1], event[2])
-                elif kind == "qr":
-                    self._show_qr(event[1])
-                elif kind == "qr_token":
-                    self._show_qr_token(event[1])
-                elif kind == "qr_done":
-                    self._qr_finished(event[1])
+                try:
+                    self._dispatch(event)
+                except Exception:
+                    pass  # never let one bad event freeze the UI loop
         except queue.Empty:
             pass
         self.root.after(100, self._poll_events)
 
-    def _set_status(self, which, text):
-        if which == "login":
-            self.login_status_var.set(text)
-        elif which == "qr":
-            self.qr_status_var.set(text)
-        elif which == "check":
-            self.check_status_var.set(text)
-            self.check_btn.config(state="normal")
+    def _dispatch(self, event):
+        kind = event[0]
+        if kind == "token":
+            self._on_token(event[1], event[2], event[3])
+        elif kind == "error":
+            self._on_error(event[1], event[2])
+        elif kind == "status":
+            self._set_status(
+                event[1], event[2], event[3] if len(event) > 3 else "info"
+            )
+        elif kind == "qr":
+            self._show_qr(event[1])
+        elif kind == "qr_token":
+            self._on_token(event[1], "QR login", "qr")
+        elif kind == "qr_done":
+            self._on_qr_done(event[1], event[2] if len(event) > 2 else "info")
+        elif kind == "check_details":
+            self._on_check_details(event[1])
 
-    def _show_token(self, token, source):
-        self._current_token = token
-        self._token_source = "login"
-        self.result_text.config(state="normal")
-        self.result_text.delete("1.0", "end")
-        self.result_text.insert("1.0", token)
-        self.result_text.config(state="disabled")
-        self.login_status_var.set(
-            f"Token retrieved via {source}. Click 'Copy Token' to copy it."
+    def _on_token(self, token, source, scope):
+        self._add_to_history(token, source)
+        if scope == "qr":
+            self._qr_token = token
+            _set_readonly_text(self.qr_text, token)
+            self.qr_copy_btn.config(state="normal")
+            self._set_status(
+                "qr",
+                f"Token retrieved via {source}. Click 'Copy Token' to copy it.",
+                "success",
+            )
+            self._set_qr_busy(False)
+        else:
+            self._login_token = token
+            _set_readonly_text(self.result_text, token)
+            self.copy_btn.config(state="normal")
+            self._set_status(
+                "login",
+                f"Token retrieved via {source}. Click 'Copy Token' to copy it.",
+                "success",
+            )
+            self._set_login_busy(False)
+
+    def _on_error(self, scope, message):
+        self._set_status(scope, f"Error: {message}", "error")
+        if scope == "login":
+            self._set_login_busy(False)
+        elif scope == "qr":
+            self._set_qr_busy(False)
+        elif scope == "check":
+            self._set_check_busy(False)
+
+    def _on_qr_done(self, message, level="info"):
+        self._set_status("qr", message, level)
+        self._set_qr_busy(False)
+
+    def _on_check_details(self, details):
+        _set_readonly_text(self.check_details_text, details)
+        self._set_status(
+            "check", "Valid token — account details shown below.", "success"
         )
-        self.login_btn.config(state="normal")
-        self.copy_btn.config(state="normal")
-
-    def _show_error(self, message):
-        self.login_status_var.set(f"Error: {message}")
-        self.login_btn.config(state="normal")
-        self.qr_start_btn.config(state="normal")
-        self.qr_cancel_btn.config(state="disabled")
-        self.check_btn.config(state="normal")
-
-    def _show_check_error(self, message):
-        self.check_status_var.set(f"Error: {message}")
-        self.check_btn.config(state="normal")
+        self._set_check_busy(False)
 
     def _show_qr(self, qr_url):
         try:
             qr = qrcode.QRCode(border=2, error_correction=ERROR_CORRECT_L)
             qr.add_data(qr_url)
             qr.make(fit=True)
-            matrix = qr.get_matrix()
-            lines = ["".join("██" if cell else "  " for cell in row) for row in matrix]
-            self.qr_text.config(state="normal")
-            self.qr_text.delete("1.0", "end")
-            self.qr_text.insert("1.0", "\n".join(lines))
-            self.qr_text.config(state="disabled")
-            self.qr_status_var.set(
-                "Scan this QR code with the Discord mobile app "
-                "(you must be logged in there)."
-            )
+            lines = [
+                "".join("██" if cell else "  " for cell in row)
+                for row in qr.get_matrix()
+            ]
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.qr_status_var.set(f"Could not render QR code: {exc}")
-
-    def _show_qr_token(self, token):
-        self._current_token = token
-        self._token_source = "qr"
-        self.qr_text.config(state="normal")
-        self.qr_text.delete("1.0", "end")
-        self.qr_text.insert("1.0", token)
-        self.qr_text.config(state="disabled")
-        self.qr_status_var.set("Token retrieved via QR login. Click 'Copy Token'.")
-        self.qr_start_btn.config(state="normal")
-        self.qr_cancel_btn.config(state="disabled")
-        self.qr_copy_btn.config(state="normal")
-
-    def _qr_finished(self, message):
-        self.qr_status_var.set(message)
-        self.qr_start_btn.config(state="normal")
-        self.qr_cancel_btn.config(state="disabled")
-
-    # -- Actions ------------------------------------------------------------
-
-    def _copy_token(self):
-        if not self._current_token:
+            self._set_status("qr", f"Could not render QR code: {exc}", "error")
             return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(self._current_token)
-        message = "Token copied to clipboard."
-        if self._token_source == "qr":
-            self.qr_status_var.set(message)
-        else:
-            self.login_status_var.set(message)
+        _set_readonly_text(self.qr_text, "\n".join(lines))
+        self._set_status(
+            "qr",
+            "Scan this QR code with your Discord mobile app "
+            "(Settings → Scan QR Code). You must be logged in on your phone.",
+            "busy",
+        )
+
+    # -- Email/password actions -------------------------------------------------
 
     def _start_login(self):
         email = self.email_var.get().strip()
         password = self.password_var.get()
-        mfa = self.mfa_var.get().strip() or None
+        mfa = self.mfa_var.get().strip().replace(" ", "") or None
 
         if not email or not password:
-            messagebox.showwarning("Missing fields", "Email and password are required.")
+            self._set_status(
+                "login", "Please enter your email and password.", "error"
+            )
+            (self.email_entry if not email else self.password_entry).focus_set()
             return
 
-        self.login_btn.config(state="disabled")
-        self.login_status_var.set("Logging in...")
+        self._set_login_busy(True)
+        self._set_status("login", "Logging in…", "busy")
         threading.Thread(
-            target=self._login_worker, args=(email, password, mfa), daemon=True
+            target=self._login_worker,
+            args=(email, password, mfa),
+            daemon=True,
         ).start()
 
     def _login_worker(self, email, password, mfa):
         try:
             token = discord_login(email, password, mfa)
-            self.events.put(("token", token, "email/password"))
-        except LoginError:
-            # API path blocked (CAPTCHA / flag) -> fall back to a real browser.
+        except CaptchaError:
             self.events.put(
-                ("status", "login",
-                 "API login blocked - opening browser. Complete the login there.")
+                (
+                    "status",
+                    "login",
+                    "Discord blocked the direct API login (CAPTCHA) — "
+                    "opening a browser instead. Finish the login there.",
+                    "busy",
+                )
             )
             self._login_browser_fallback(email, password)
+            return
+        except LoginError as exc:
+            self.events.put(("error", "login", str(exc)))
+            return
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.events.put(("error", f"Unexpected error: {exc}"))
+            self.events.put(("error", "login", f"Unexpected error: {exc}"))
+            return
+        self.events.put(("token", token, "email/password", "login"))
 
     def _login_browser_fallback(self, email, password):
         try:
             token = _browser_login(email, password)
-            if token:
-                self.events.put(("token", token, "browser login"))
-            else:
-                self.events.put(("error", "Browser login timed out or was cancelled."))
         except LoginError as exc:
-            self.events.put(("error", str(exc)))
+            self.events.put(("error", "login", str(exc)))
+            return
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.events.put(("error", f"Browser login failed: {exc}"))
+            self.events.put(("error", "login", f"Browser login failed: {exc}"))
+            return
+        if token:
+            self.events.put(("token", token, "browser login", "login"))
+        else:
+            self.events.put(
+                ("error", "login", "Browser login timed out or was cancelled.")
+            )
+
+    # -- Token check actions -----------------------------------------------------
 
     def _start_check(self):
         token = self.check_token_var.get().strip()
         if not token:
-            messagebox.showwarning("Missing token", "Paste a token to check.")
+            self._set_status(
+                "check",
+                "Paste a token first, then click 'Check Token'.",
+                "error",
+            )
+            self.check_entry.focus_set()
             return
-        self.check_btn.config(state="disabled")
-        self.check_status_var.set("Checking token...")
-        threading.Thread(target=self._check_worker, args=(token,), daemon=True).start()
+        self._set_check_busy(True)
+        self._set_status("check", "Checking token…", "busy")
+        threading.Thread(
+            target=self._check_worker, args=(token,), daemon=True
+        ).start()
 
     def _check_worker(self, token):
         try:
             user, error = get_self_user(token)
-            if error:
-                self.events.put(("error_check", error))
-            else:
-                name = user.get("username", "?")
-                disc = user.get("discriminator", "0")
-                uid = user.get("id", "?")
-                self.events.put(
-                    ("status", "check",
-                     f"Valid token for {name}#{disc} (ID: {uid}).")
-                )
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.events.put(("error_check", f"Unexpected error: {exc}"))
+            self.events.put(("error", "check", f"Unexpected error: {exc}"))
+            return
+        if error:
+            self.events.put(("error", "check", error))
+            return
+        lines = [
+            f"Username:    {user.get('username', '?')}#{user.get('discriminator', '0')}",
+            f"User ID:     {user.get('id', '?')}",
+        ]
+        if user.get("email"):
+            lines.append(f"Email:       {user['email']}")
+        lines.append(
+            f"2FA enabled: {'Yes' if user.get('mfa_enabled') else 'No'}"
+        )
+        lines.append(f"Verified:    {'Yes' if user.get('verified') else 'No'}")
+        self.events.put(("check_details", "\n".join(lines)))
 
-    # -- QR actions (full implementation arrives in the QR step) -------------
+    # -- QR actions ----------------------------------------------------------------
 
     def _start_qr(self):
         self._qr_stop.clear()
-        self.qr_text.config(state="normal")
-        self.qr_text.delete("1.0", "end")
-        self.qr_text.config(state="disabled")
-        self.qr_status_var.set("Connecting to Discord remote-auth gateway...")
-        self.qr_start_btn.config(state="disabled")
-        self.qr_cancel_btn.config(state="normal")
+        _set_readonly_text(self.qr_text, "")
         self.qr_copy_btn.config(state="disabled")
+        self._set_qr_busy(True)
+        self._set_status(
+            "qr", "Connecting to Discord's remote-auth gateway…", "busy"
+        )
         threading.Thread(target=self._qr_worker, daemon=True).start()
 
     def _cancel_qr(self):
         self._qr_stop.set()
+        self._close_qr_socket()
+        self._set_status(
+            "qr", "Cancelled. Click 'Start QR Login' to try again.", "info"
+        )
+        self._set_qr_busy(False)
+
+    def _close_qr_socket(self):
         ws = self._qr_ws
         if ws is not None:
             try:
                 ws.close()
             except Exception:  # noqa: BLE001 - best-effort close
                 pass
-        self.qr_status_var.set("Cancelled.")
-        self.qr_start_btn.config(state="normal")
-        self.qr_cancel_btn.config(state="disabled")
 
     def _qr_worker(self):
-        """Run Discord's remote-auth v2 handshake and wait for a phone scan."""
         try:
-            private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-            public_key = private_key.public_key()
-            spki = public_key.public_bytes(
-                serialization.Encoding.DER,
-                serialization.PublicFormat.SubjectPublicKeyInfo,
-            )
-            encoded_public_key = base64.b64encode(spki).decode("utf-8")
-
-            ws = create_connection(
-                "wss://remote-auth-gateway.discord.gg/?v=2",
-                origin="https://discord.com",
-                header={"User-Agent": USER_AGENT},
-                timeout=30,
-            )
-            self._qr_ws = ws
-            try:
-                hello = json.loads(ws.recv())
-                if hello.get("op") != "hello":
-                    raise LoginError("Unexpected remote-auth handshake payload.")
-                heartbeat_interval = hello.get("heartbeat_interval", 41250) / 1000.0
-
-                ws.send(
-                    json.dumps({"op": "init", "encoded_public_key": encoded_public_key})
-                )
-
-                last_heartbeat = time.time()
-                while not self._qr_stop.is_set():
-                    ws.settimeout(0.5)
-                    try:
-                        raw = ws.recv()
-                    except WebSocketTimeoutException:
-                        raw = None
-
-                    # Heartbeats must keep flowing while waiting for the scan,
-                    # otherwise the gateway drops the connection.
-                    if time.time() - last_heartbeat >= heartbeat_interval:
-                        ws.send('{"op":"heartbeat"}')
-                        last_heartbeat = time.time()
-
-                    if not raw:
-                        continue
-
-                    msg = json.loads(raw)
-                    op = msg.get("op")
-
-                    if op == "nonce_proof":
-                        nonce = _rsa_decrypt(private_key, msg["encrypted_nonce"])
-                        proof = base64.urlsafe_b64encode(nonce).decode("utf-8").rstrip("=")
-                        ws.send(json.dumps({"op": "nonce_proof", "nonce": proof}))
-
-                    elif op == "pending_remote_init":
-                        fingerprint = msg["fingerprint"]
-                        self.events.put(("qr", f"https://discord.com/ra/{fingerprint}"))
-
-                    elif op == "pending_ticket":
-                        payload = _rsa_decrypt(
-                            private_key, msg["encrypted_user_payload"]
-                        ).decode("utf-8")
-                        parts = payload.split(":")
-                        username = parts[3] if len(parts) > 3 else "?"
-                        self.events.put(
-                            (
-                                "status",
-                                "qr",
-                                f"Scanned by {username} - approve login in the Discord mobile app.",
-                            )
-                        )
-
-                    elif op == "pending_login":
-                        token = self._exchange_ticket(msg["ticket"], private_key)
-                        self.events.put(("qr_token", token))
-                        break
-
-                    elif op == "cancel":
-                        self.events.put(("status", "qr", "Login cancelled in the mobile app."))
-                        self.events.put(("qr_done", "Login cancelled in the mobile app."))
-                        break
-
-                    elif op == "heartbeat_ack":
-                        pass
-            finally:
-                self._qr_ws = None
-                try:
-                    ws.close()
-                except Exception:  # noqa: BLE001 - best-effort close
-                    pass
-        except WebSocketException as exc:
+            token = self._qr_api_login()
+        except _QrTimeout:
             if not self._qr_stop.is_set():
                 self.events.put(
-                    ("status", "qr",
-                     "API QR login failed - opening browser. Scan the QR there.")
+                    (
+                        "qr_done",
+                        "QR login timed out waiting for a scan. "
+                        "Click 'Start QR Login' to try again.",
+                        "error",
+                    )
                 )
-                self._qr_browser_fallback()
-        except LoginError as exc:
-            if not self._qr_stop.is_set():
-                self.events.put(
-                    ("status", "qr",
-                     f"API QR login blocked ({exc}) - opening browser. Scan the QR there.")
+            return
+        except (WebSocketException, LoginError) as exc:
+            if self._qr_stop.is_set():
+                return
+            suffix = f" ({exc})" if str(exc) else ""
+            self.events.put(
+                (
+                    "status",
+                    "qr",
+                    f"Direct QR login failed{suffix} — opening a browser "
+                    "instead. Scan the QR code there.",
+                    "busy",
                 )
-                self._qr_browser_fallback()
+            )
+            self._qr_browser_fallback()
+            return
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
             if not self._qr_stop.is_set():
-                self.events.put(("qr_done", f"QR login failed: {exc}"))
+                self.events.put(("qr_done", f"QR login failed: {exc}", "error"))
+            return
+        if token:
+            self.events.put(("qr_token", token))
+
+    def _qr_api_login(self):
+        """Run Discord's remote-auth v2 handshake and wait for a phone scan.
+
+        Returns the token on success, or None if the login was cancelled
+        (in the mobile app or via the Cancel button). Raises LoginError /
+        WebSocketException on failure so the caller can fall back to a
+        browser window.
+        """
+        private_key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        spki = private_key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        ws = create_connection(
+            "wss://remote-auth-gateway.discord.gg/?v=2",
+            origin="https://discord.com",
+            header=[f"User-Agent: {_current_identity().user_agent()}"],
+            timeout=30,
+        )
+        self._qr_ws = ws
+        try:
+            hello = json.loads(ws.recv())
+            if hello.get("op") != "hello":
+                raise LoginError("Unexpected remote-auth handshake payload.")
+            heartbeat_interval = hello.get("heartbeat_interval", 41250) / 1000.0
+
+            ws.send(
+                json.dumps(
+                    {
+                        "op": "init",
+                        "encoded_public_key": base64.b64encode(spki).decode(
+                            "utf-8"
+                        ),
+                    }
+                )
+            )
+
+            started = time.time()
+            last_heartbeat = started
+            while not self._qr_stop.is_set():
+                if time.time() - started > QR_LOGIN_TIMEOUT:
+                    raise _QrTimeout()
+                ws.settimeout(0.5)
+                try:
+                    raw = ws.recv()
+                except WebSocketTimeoutException:
+                    raw = None
+
+                # Heartbeats must keep flowing while waiting for the scan,
+                # otherwise the gateway drops the connection.
+                if time.time() - last_heartbeat >= heartbeat_interval:
+                    ws.send('{"op": "heartbeat"}')
+                    last_heartbeat = time.time()
+
+                if not raw:
+                    continue
+
+                msg = json.loads(raw)
+                op = msg.get("op")
+
+                if op == "nonce_proof":
+                    nonce = _rsa_decrypt(private_key, msg["encrypted_nonce"])
+                    proof = (
+                        base64.urlsafe_b64encode(nonce)
+                        .decode("utf-8")
+                        .rstrip("=")
+                    )
+                    ws.send(json.dumps({"op": "nonce_proof", "nonce": proof}))
+
+                elif op == "pending_remote_init":
+                    self.events.put(
+                        ("qr", f"https://discord.com/ra/{msg['fingerprint']}")
+                    )
+
+                elif op == "pending_ticket":
+                    payload = _rsa_decrypt(
+                        private_key, msg["encrypted_user_payload"]
+                    ).decode("utf-8")
+                    parts = payload.split(":")
+                    username = parts[3] if len(parts) > 3 else "?"
+                    self.events.put(
+                        (
+                            "status",
+                            "qr",
+                            f"Scanned by {username} — approve the login in "
+                            "the Discord mobile app.",
+                            "busy",
+                        )
+                    )
+
+                elif op == "pending_login":
+                    return exchange_ticket(msg["ticket"], private_key)
+
+                elif op == "cancel":
+                    self.events.put(
+                        (
+                            "qr_done",
+                            "Login cancelled in the mobile app. "
+                            "Click 'Start QR Login' to try again.",
+                            "error",
+                        )
+                    )
+                    return None
+
+                elif op == "heartbeat_ack":
+                    pass
+            return None
+        finally:
+            if self._qr_ws is ws:
+                self._qr_ws = None
+            try:
+                ws.close()
+            except Exception:  # noqa: BLE001 - best-effort close
+                pass
 
     def _qr_browser_fallback(self):
         try:
-            token = _browser_qr_login()
-            if token:
-                self.events.put(("qr_token", token))
-            else:
-                self.events.put(("qr_done", "Browser QR login timed out or was cancelled."))
+            token = _browser_login(qr=True)
         except LoginError as exc:
-            self.events.put(("qr_done", str(exc)))
+            self.events.put(("qr_done", str(exc), "error"))
+            return
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.events.put(("qr_done", f"Browser QR login failed: {exc}"))
-
-    def _exchange_ticket(self, ticket, private_key):
-        """Exchange a remote-auth ticket for an encrypted token, then decrypt it."""
-        try:
-            response = cffi_requests.post(
-                f"{API_BASE}/users/@me/remote-auth/login",
-                json={"ticket": ticket},
-                headers=HEADERS,
-                timeout=30,
-                impersonate="chrome",
-                proxies=_proxies(),
+            self.events.put(
+                ("qr_done", f"Browser QR login failed: {exc}", "error")
             )
-        except NETWORK_ERRORS as exc:
-            raise LoginError(f"Network error during ticket exchange: {exc}") from exc
-
-        data = _safe_json(response)
-        _raise_for_captcha(data)
-        if "encrypted_token" not in data:
-            raise LoginError(f"Ticket exchange failed: {data}")
-        return _rsa_decrypt(private_key, data["encrypted_token"]).decode("utf-8")
+            return
+        if token:
+            self.events.put(("qr_token", token))
+        else:
+            self.events.put(
+                (
+                    "qr_done",
+                    "Browser QR login timed out or was cancelled. "
+                    "Click 'Start QR Login' to try again.",
+                    "error",
+                )
+            )
 
 
 def main():
-    # Refresh the client identity in the background so login requests use the
-    # current desktop build; the hardcoded fallback is used until it finishes.
-    threading.Thread(target=refresh_identity, daemon=True).start()
+    # Refresh the client identity in the background so login requests use
+    # the current desktop build; the hardcoded fallback is used until it
+    # finishes.
+    threading.Thread(
+        target=refresh_identity, daemon=True, name="identity-refresh"
+    ).start()
     root = tk.Tk()
     TokenApp(root)
     root.mainloop()
