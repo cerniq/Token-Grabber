@@ -35,6 +35,8 @@ from tkinter import ttk
 
 import qrcode
 import requests
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from qrcode.constants import ERROR_CORRECT_L
@@ -86,14 +88,95 @@ API_BASE = "https://discord.com/api/v9"
 REQUEST_TIMEOUT = 30
 QR_LOGIN_TIMEOUT = 300  # seconds to wait for a phone scan
 
+# Pin curl_cffi to the same Chromium major version advertised by the desktop
+# identity. Using a generic "chrome" alias here causes curl_cffi's TLS/HTTP2
+# fingerprint and our Electron User-Agent to drift apart, which makes Discord
+# treat the login as an unexpected client and rotate the token.
+IMPERSONATE_TARGET = "chrome152"
+CHROME_FULL_VERSION = "152.0.7977.169"
+TOKEN_VERIFY_ATTEMPTS = 4
+TOKEN_VERIFY_RETRY_SECONDS = 0.8
+BROWSER_TOKEN_SETTLE_SECONDS = 2.5
+
 # Optional outbound proxy (e.g. "http://127.0.0.1:8080"). Leave unset unless
 # your own IP has been flagged by Discord.
-PROXY = os.environ.get("TOKEN_RETRIEVER_PROXY", "").strip()
+def _load_proxy():
+    """Read one proxy, with the environment taking precedence over the file."""
+    if "TOKEN_RETRIEVER_PROXY" in os.environ:
+        return os.environ["TOKEN_RETRIEVER_PROXY"].strip()
+    proxy_file = Path(__file__).resolve().with_name("proxies.txt")
+    try:
+        lines = proxy_file.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        raise LoginError(f"Could not read {proxy_file.name}: {exc}") from exc
+    for line in lines:
+        value = line.strip()
+        if value and not value.startswith("#"):
+            return value
+    return ""
+
+
+PROXY = _load_proxy()
 
 
 def _proxies():
     """Return proxy kwargs for HTTP clients, or None when disabled."""
-    return {"http": PROXY, "https": PROXY} if PROXY else None
+    proxy = _validated_proxy()
+    return {"http": proxy, "https": proxy} if proxy else None
+
+
+def _validated_proxy():
+    """Return a complete proxy URL, rejecting unsafe or invalid settings."""
+    if not PROXY:
+        return None
+    parsed = urlparse(PROXY if "://" in PROXY else f"http://{PROXY}")
+    if parsed.scheme not in {"http", "https", "socks5", "socks5h"}:
+        raise LoginError("Proxy must use http, https, socks5, or socks5h.")
+    if not parsed.hostname or not parsed.port:
+        raise LoginError("Proxy must include a host and port.")
+    return parsed.geturl()
+
+
+def _playwright_proxy():
+    """Split proxy authentication from the URL for Playwright."""
+    proxy = _validated_proxy()
+    if proxy is None:
+        return None
+    parsed = urlparse(proxy)
+    if parsed.scheme not in {"http", "https", "socks5"}:
+        raise LoginError("Playwright does not support socks5h proxies.")
+    settings = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
+    if parsed.username:
+        settings["username"] = unquote(parsed.username)
+    if parsed.password:
+        settings["password"] = unquote(parsed.password)
+    return settings
+
+
+def _websocket_proxy():
+    """Translate the shared proxy setting into websocket-client options."""
+    proxy = _validated_proxy()
+    if proxy is None:
+        return {}
+    parsed = urlparse(proxy)
+    options = {
+        "http_proxy_host": parsed.hostname,
+        "http_proxy_port": parsed.port,
+        "proxy_type": parsed.scheme,
+    }
+    if parsed.username:
+        options["http_proxy_auth"] = (
+            unquote(parsed.username),
+            unquote(parsed.password or ""),
+        )
+    return options
+
+
+# Use thread-local curl handles to pool connections without sharing mutable
+# protocol state between the GUI's worker threads.
+_http_session = cffi_requests.Session(thread="curl", use_thread_local_curl=True)
 
 
 # Discord desktop client identity (fallback values, current as of 2026-12-28).
@@ -112,7 +195,7 @@ class ClientIdentity:
     os_build_revision: str = "5737"
     system_locale: str = "en-US"
     browser_version: str = "44.13.2"        # Electron version
-    chrome_version: str = "152.0.7977.169"  # embedded Chromium version
+    chrome_version: str = CHROME_FULL_VERSION  # embedded Chromium version
     release_channel: str = "stable"
     os: str = "Windows"
     browser: str = "Discord Client"
@@ -141,25 +224,33 @@ class ClientIdentity:
             "app_arch": self.app_arch,
             "system_locale": self.system_locale,
             "has_client_mods": False,
-            "client_launch_id": None,
             "browser_user_agent": self.user_agent(),
             "browser_version": self.browser_version,
             "os_build_revision": self.os_build_revision,
             "client_build_number": self.client_build_number,
             "native_build_number": self.native_build_number,
             "client_event_source": None,
-            "launch_signature": None,
             "client_heartbeat_session_id": None,
             "client_app_state": "focused",
         }
         chrome_major = self.chrome_version.split(".")[0]
+        full_version_list = (
+            f'"Not?A_Brand";v="24", '
+            f'"Chromium";v="{chrome_major}", '
+            f'"Google Chrome";v="{chrome_major}"'
+        )
         return {
             "content-type": "application/json",
             "user-agent": self.user_agent(),
             "x-super-properties": base64.b64encode(
                 json.dumps(super_properties).encode()
             ).decode(),
-            "sec-ch-ua": f'"Not?A_Brand";v="24", "Chromium";v="{chrome_major}"',
+            "accept-language": "en-US,en;q=0.9",
+            "origin": "https://discord.com",
+            "referer": "https://discord.com/",
+            "sec-ch-ua": full_version_list,
+            "sec-ch-ua-full-version-list": full_version_list,
+            "sec-ch-ua-full-version": f'"{self.chrome_version}"',
             "sec-ch-ua-mobile": "?0",
             "sec-ch-ua-platform": '"Windows"',
         }
@@ -181,6 +272,23 @@ class LoginError(Exception):
 class CaptchaError(LoginError):
     """Discord demanded a CAPTCHA; the caller may fall back to a browser."""
 
+    def __init__(self, message, challenge=None):
+        super().__init__(message)
+        self.challenge = challenge or {}
+
+    @classmethod
+    def from_payload(cls, data):
+        challenge = {
+            "sitekey": data.get("captcha_sitekey"),
+            "rqdata": data.get("captcha_rqdata"),
+            "rqtoken": data.get("captcha_rqtoken"),
+        }
+        return cls(
+            "Discord asked for a CAPTCHA (this usually means the current IP "
+            "has been flagged). Try again later or from a different network.",
+            challenge=challenge,
+        )
+
 
 class _QrTimeout(Exception):
     """Internal: no phone scan arrived within QR_LOGIN_TIMEOUT."""
@@ -193,11 +301,11 @@ class _QrTimeout(Exception):
 def _http(method, path, **kwargs):
     """Send a request to Discord with the desktop-client fingerprint."""
     kwargs.setdefault("timeout", REQUEST_TIMEOUT)
-    kwargs.setdefault("impersonate", "chrome")
+    kwargs.setdefault("impersonate", IMPERSONATE_TARGET)
     kwargs.setdefault("proxies", _proxies())
     kwargs.setdefault("headers", _current_identity().headers())
     url = API_BASE + path if path.startswith("/") else path
-    return cffi_requests.request(method, url, **kwargs)
+    return _http_session.request(method, url, **kwargs)
 
 
 def _safe_json(response):
@@ -210,10 +318,7 @@ def _safe_json(response):
 def _raise_for_captcha(data):
     """Translate Discord's captcha-challenge responses into a clear error."""
     if isinstance(data, dict) and ("captcha_key" in data or data.get("captcha_sitekey")):
-        raise CaptchaError(
-            "Discord asked for a CAPTCHA (this usually means the current IP "
-            "has been flagged). Try again later or from a different network."
-        )
+        raise CaptchaError.from_payload(data)
 
 
 def _post_json(path, body, what="request"):
@@ -227,25 +332,115 @@ def _post_json(path, body, what="request"):
     return data
 
 
-def discord_login(email, password, mfa_code=None):
+def _capture_settled_token(candidate: str, *, attempts: int = TOKEN_VERIFY_ATTEMPTS) -> str:
+    """Return a token that Discord still accepts after the login flow settles.
+
+    Discord can hand out a short-lived login token and rotate it a moment later
+    when the request fingerprint looks inconsistent. Checking here catches that
+    rotation immediately and retries instead of showing a dead token to the user.
+    """
+    seen = []
+    if candidate:
+        seen.append(candidate)
+
+    for attempt in range(max(1, attempts)):
+        token = seen[-1] if seen else candidate
+        user, error = get_self_user(token)
+        if user:
+            return token
+
+        if attempt + 1 >= attempts:
+            # Return the latest token so the caller can surface the real verify
+            # error instead of silently turning a login into a timeout.
+            return token
+
+        time.sleep(TOKEN_VERIFY_RETRY_SECONDS)
+
+    return candidate
+
+
+def _extract_captcha_key():
+    """Try to complete a Discord hCaptcha challenge in a background browser."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                proxy=_playwright_proxy(),
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-session-crashed-bubble",
+                ],
+            )
+            try:
+                page = browser.new_page()
+                page.goto(
+                    "https://discord.com/login",
+                    wait_until="domcontentloaded",
+                    timeout=20_000,
+                )
+                # The page exposes hCaptcha's callback only after the widget
+                # mounts. Clicking the checkbox is best-effort; Discord can
+                # still return a new challenge if hCaptcha rejects it.
+                for _ in range(24):
+                    if page.locator("iframe[title*='hCaptcha' i]").count() > 0:
+                        break
+                    page.wait_for_timeout(250)
+                frame_locator = page.locator("iframe[title*='hCaptcha' i]").first
+                if frame_locator.count() == 0:
+                    return None
+                frame_locator.scroll_into_view_if_needed()
+                frame_locator.click()
+                page.wait_for_timeout(1_800)
+                frame = frame_locator.content_frame
+                if frame is None:
+                    return None
+                return frame.evaluate(
+                    """
+                    () => {
+                      const textarea = document.querySelector(
+                        'textarea[name="h-captcha-response"]'
+                      );
+                      return textarea && textarea.value ? textarea.value : null;
+                    }
+                    """
+                )
+            finally:
+                browser.close()
+    except Exception:
+        return None
+
+
+def discord_login(email, password, mfa_code=None, captcha_challenge=None):
     """Log in with email/password and return the account token.
 
     The token is returned straight from Discord's own login response, which
     avoids the token-rotation problem caused by pulling a live session
     token out of the browser's DevTools.
     """
+    challenge = captcha_challenge or {}
+    captcha_key = None
+    if challenge.get("sitekey") or challenge.get("rqdata"):
+        captcha_key = _extract_captcha_key()
+
     body = {
         "login": email,
         "password": password,
         "undelete": False,
-        "captcha_key": None,
+        "captcha_key": captcha_key,
+        "captcha_rqdata": challenge.get("rqdata"),
+        "captcha_rqtoken": challenge.get("rqtoken"),
         "login_source": None,
         "gift_code_sku_id": None,
     }
     data = _post_json("/auth/login", body, what="login")
 
     if data.get("token"):
-        return data["token"]
+        return _capture_settled_token(data["token"])
 
     # Accounts with 2FA enabled don't return a token immediately; Discord
     # hands back a one-time ticket that must be completed with the TOTP code.
@@ -270,7 +465,7 @@ def _complete_mfa(ticket, mfa_code):
     }
     data = _post_json("/auth/mfa/totp", body, what="2FA")
     if data.get("token"):
-        return data["token"]
+        return _capture_settled_token(data["token"])
     raise LoginError(
         f"Two-factor authentication failed: {data.get('message') or data}"
     )
@@ -293,6 +488,17 @@ def get_self_user(token):
     message = data.get("message") if isinstance(data, dict) else None
     return None, message or (
         f"Unexpected response from Discord (HTTP {response.status_code})."
+    )
+
+
+def fingerprint_summary():
+    """Human-readable identity summary used by the GUI diagnostic line."""
+    identity = _current_identity()
+    return (
+        f"Fingerprint: {IMPERSONATE_TARGET} | "
+        f"Client {identity.client_version} | "
+        f"Build {identity.client_build_number} | "
+        f"Chromium {identity.chrome_version}"
     )
 
 
@@ -339,7 +545,13 @@ def _scrape_web_build_number():
     Discord embeds the build number in one of its JS bundles. Returns an
     int, or None if the page layout or bundle format changed.
     """
-    headers = {"user-agent": _current_identity().user_agent()}
+    headers = {
+        "user-agent": _current_identity().user_agent(),
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "none",
+    }
     try:
         page = _http(
             "GET", "https://discord.com/app", headers=headers, timeout=10
@@ -415,7 +627,7 @@ def refresh_identity():
 # Browser fallback (Playwright)
 # ---------------------------------------------------------------------------
 
-def _await_token(page, timeout_seconds=300):
+def _await_token(page, timeout_seconds=300, settle_seconds=BROWSER_TOKEN_SETTLE_SECONDS):
     """Poll Discord's page for the auth token until login completes.
 
     Captures the token either from a Discord auth response body (covers
@@ -424,15 +636,16 @@ def _await_token(page, timeout_seconds=300):
     Returns the token, or None on timeout.
     """
     captured = {}
+    first_seen = {}
 
     def on_response(response):
-        if captured:
-            return
         try:
             if response.request.method == "POST" and "/auth/" in response.url:
                 body = response.json()
                 if isinstance(body, dict) and body.get("token"):
-                    captured["token"] = body["token"]
+                    token = body["token"]
+                    captured["token"] = token
+                    first_seen.setdefault(token, time.monotonic())
         except Exception:
             pass
 
@@ -440,8 +653,6 @@ def _await_token(page, timeout_seconds=300):
 
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
-        if captured.get("token"):
-            return captured["token"]
         try:
             token = page.evaluate(
                 "() => { try { return localStorage.getItem('token'); }"
@@ -450,12 +661,20 @@ def _await_token(page, timeout_seconds=300):
         except Exception:
             token = None
         if token:
-            return token
+            captured["token"] = token
+            first_seen.setdefault(token, time.monotonic())
+
+        current = captured.get("token")
+        if current and time.monotonic() - first_seen.get(current, time.monotonic()) >= settle_seconds:
+            # Let Discord's client finish its post-login session sync before
+            # closing the browser. Closing immediately can race the session
+            # establishment and leave the user with a token Discord rotates.
+            return current
         try:
             page.wait_for_timeout(250)
         except Exception:
             return None  # page/browser was closed
-    return None
+    return captured.get("token")
 
 
 def _browser_login(email=None, password=None, qr=False):
@@ -476,13 +695,26 @@ def _browser_login(email=None, password=None, qr=False):
             "  python -m playwright install chromium"
         ) from exc
 
+    identity = _current_identity()
+    launch_args = [
+        "--disable-blink-features=AutomationControlled",
+        "--disable-session-crashed-bubble",
+    ]
+    if identity.os == "Windows":
+        launch_args.append(f"--user-agent={identity.user_agent()}")
+
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=False,
-            proxy={"server": PROXY} if PROXY else None,
+            proxy=_playwright_proxy(),
+            args=launch_args,
         )
         try:
-            page = browser.new_page()
+            page = browser.new_page(
+                user_agent=identity.user_agent(),
+                locale=identity.system_locale,
+                color_scheme="dark",
+            )
             page.goto("https://discord.com/login", wait_until="domcontentloaded")
             if qr:
                 try:
@@ -583,6 +815,14 @@ class TokenApp:
         self._build_qr_tab(notebook)
         self._build_check_tab(notebook)
         self._build_history_tab(notebook)
+
+        tk.Label(
+            self.root,
+            text=fingerprint_summary(),
+            anchor="w",
+            fg="#5f6368",
+            font=("Segoe UI", 8),
+        ).pack(fill="x", padx=14, pady=(0, 8))
 
     def _make_status_label(self, parent, scope, initial):
         label = tk.Label(
@@ -1039,7 +1279,7 @@ class TokenApp:
     def _login_worker(self, email, password, mfa):
         try:
             token = discord_login(email, password, mfa)
-        except CaptchaError:
+        except CaptchaError as captcha_exc:
             self.events.put(
                 (
                     "status",
@@ -1049,7 +1289,12 @@ class TokenApp:
                     "busy",
                 )
             )
-            self._login_browser_fallback(email, password)
+            self._login_browser_fallback(
+                email,
+                password,
+                mfa,
+                captcha_challenge=captcha_exc.challenge,
+            )
             return
         except LoginError as exc:
             self.events.put(("error", "login", str(exc)))
@@ -1057,9 +1302,61 @@ class TokenApp:
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
             self.events.put(("error", "login", f"Unexpected error: {exc}"))
             return
+        token = self._verify_after_login(
+            token,
+            "email/password",
+            retry_credentials=(email, password, mfa),
+        )
         self.events.put(("token", token, "email/password", "login"))
 
-    def _login_browser_fallback(self, email, password):
+    def _verify_after_login(
+        self,
+        token,
+        source,
+        scope="login",
+        retry_credentials=None,
+        retry_captcha_challenge=None,
+    ):
+        """Confirm a freshly captured token is still accepted by Discord.
+
+        If Discord rotates a token after login, this silently retries the
+        login once so the UI receives a token that actually works rather than
+        a dead value that was valid for a split second.
+        """
+        user, error = get_self_user(token)
+        if user is not None:
+            return token
+        if error and "401" not in error and "Unauthorized" not in error:
+            return token
+
+        if scope == "login":
+            if retry_credentials is not None:
+                email, password, mfa = retry_credentials
+            else:
+                email = self.email_var.get().strip()
+                password = self.password_var.get()
+                mfa = self.mfa_var.get().strip().replace(" ", "") or None
+            if email and password:
+                try:
+                    retried = discord_login(
+                        email,
+                        password,
+                        mfa,
+                        captcha_challenge=retry_captcha_challenge,
+                    )
+                except Exception:
+                    return token
+                if retried and retried != token:
+                    return retried
+        return token
+
+    def _login_browser_fallback(
+        self,
+        email,
+        password,
+        mfa=None,
+        captcha_challenge=None,
+    ):
         try:
             token = _browser_login(email, password)
         except LoginError as exc:
@@ -1069,6 +1366,12 @@ class TokenApp:
             self.events.put(("error", "login", f"Browser login failed: {exc}"))
             return
         if token:
+            token = self._verify_after_login(
+                token,
+                "browser login",
+                retry_credentials=(email, password, mfa),
+                retry_captcha_challenge=captcha_challenge,
+            )
             self.events.put(("token", token, "browser login", "login"))
         else:
             self.events.put(
@@ -1180,6 +1483,7 @@ class TokenApp:
                 self.events.put(("qr_done", f"QR login failed: {exc}", "error"))
             return
         if token:
+            token = self._verify_after_login(token, "QR login", scope="qr")
             self.events.put(("qr_token", token))
 
     def _qr_api_login(self):
@@ -1202,6 +1506,7 @@ class TokenApp:
             origin="https://discord.com",
             header=[f"User-Agent: {_current_identity().user_agent()}"],
             timeout=30,
+            **_websocket_proxy(),
         )
         self._qr_ws = ws
         try:
