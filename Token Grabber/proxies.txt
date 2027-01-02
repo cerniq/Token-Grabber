@@ -1,1 +1,8 @@
-view readme for correct proxy format
+# The first non-empty, non-comment line is used for the entire app session.
+# Replace the example below with your proxy credentials, then remove its '#'.
+# Percent-encode special characters in usernames and passwords (%40 for '@').
+#
+# http://USERNAME:PASSWORD@HOST:PORT
+# socks5h://USERNAME:PASSWORD@HOST:PORT
+#
+# Leave every line commented to connect directly.
