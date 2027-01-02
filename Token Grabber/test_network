@@ -1,0 +1,83 @@
+"""Regression tests for the shared network configuration (no real requests)."""
+
+import unittest
+from unittest.mock import patch
+
+import Token_Grabber as app
+
+
+class NetworkConfigurationTests(unittest.TestCase):
+    def test_proxy_file_loads_the_first_active_entry(self):
+        lines = "\n# comment\nhttp://user:pass@localhost:8080\nignored\n"
+        with patch.dict(app.os.environ, {}, clear=True), patch.object(
+            app.Path, "read_text", return_value=lines
+        ) as read:
+            self.assertEqual(app._load_proxy(), "http://user:pass@localhost:8080")
+        read.assert_called_once_with(encoding="utf-8")
+
+    def test_empty_proxy_environment_overrides_the_file(self):
+        with patch.dict(
+            app.os.environ, {"TOKEN_RETRIEVER_PROXY": ""}, clear=True
+        ), patch.object(app.Path, "read_text") as read:
+            self.assertEqual(app._load_proxy(), "")
+        read.assert_not_called()
+
+    def test_missing_or_commented_proxy_file_uses_a_direct_connection(self):
+        with patch.dict(app.os.environ, {}, clear=True), patch.object(
+            app.Path, "read_text", side_effect=FileNotFoundError
+        ):
+            self.assertEqual(app._load_proxy(), "")
+        with patch.dict(app.os.environ, {}, clear=True), patch.object(
+            app.Path, "read_text", return_value="\n# direct connection\n"
+        ):
+            self.assertEqual(app._load_proxy(), "")
+
+    def test_direct_connections_do_not_configure_a_proxy(self):
+        with patch.object(app, "PROXY", ""):
+            self.assertIsNone(app._proxies())
+            self.assertIsNone(app._playwright_proxy())
+            self.assertEqual(app._websocket_proxy(), {})
+
+    def test_authenticated_http_proxy_is_used_by_all_clients(self):
+        proxy = "http://user%40example:p%40ss@127.0.0.1:8080"
+        with patch.object(app, "PROXY", proxy):
+            self.assertEqual(app._proxies(), {"http": proxy, "https": proxy})
+            self.assertEqual(
+                app._playwright_proxy(),
+                {
+                    "server": "http://127.0.0.1:8080",
+                    "username": "user@example",
+                    "password": "p@ss",
+                },
+            )
+            self.assertEqual(
+                app._websocket_proxy(),
+                {
+                    "http_proxy_host": "127.0.0.1",
+                    "http_proxy_port": 8080,
+                    "proxy_type": "http",
+                    "http_proxy_auth": ("user@example", "p@ss"),
+                },
+            )
+
+    def test_scheme_is_added_and_socks_proxy_keeps_remote_dns(self):
+        with patch.object(app, "PROXY", "127.0.0.1:8080"):
+            self.assertEqual(app._validated_proxy(), "http://127.0.0.1:8080")
+        with patch.object(app, "PROXY", "socks5h://127.0.0.1:1080"):
+            self.assertEqual(app._websocket_proxy()["proxy_type"], "socks5h")
+
+    def test_invalid_proxy_is_rejected_before_network_access(self):
+        for proxy in ("ftp://localhost:8080", "localhost", "not a url"):
+            with self.subTest(proxy=proxy), patch.object(app, "PROXY", proxy):
+                with self.assertRaises(app.LoginError):
+                    app._validated_proxy()
+
+    def test_http_uses_the_shared_session(self):
+        with patch.object(app._http_session, "request") as request:
+            app._http("GET", "/users/@me")
+            request.assert_called_once()
+            self.assertIsNone(request.call_args.kwargs["proxies"])
+
+
+if __name__ == "__main__":
+    unittest.main()
